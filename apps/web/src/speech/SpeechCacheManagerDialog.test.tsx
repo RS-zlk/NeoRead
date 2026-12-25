@@ -42,6 +42,10 @@ const sampleSummary: SpeechCacheLibrarySummary = {
       library: "papers",
       type: "pdf",
       readyForActiveConfig: true,
+      readyAnyConfig: true,
+      readyProvider: "openai",
+      readyModel: "qwen3-tts-0.6b",
+      readyVoice: "Vivian",
       readyScopes: ["translation"],
       readyCompletedAt: daysAgo(400),
       unverified: false,
@@ -90,6 +94,7 @@ const sampleSummary: SpeechCacheLibrarySummary = {
       library: "papers",
       type: "pdf",
       readyForActiveConfig: false,
+      readyAnyConfig: false,
       unverified: true,
       running: false,
       cacheFiles: 20,
@@ -104,6 +109,9 @@ const sampleSummary: SpeechCacheLibrarySummary = {
       library: "papers",
       type: "pdf",
       readyForActiveConfig: true,
+      readyAnyConfig: true,
+      readyProvider: "openai",
+      readyVoice: "Vivian",
       readyScopes: ["translation"],
       unverified: false,
       running: false,
@@ -120,6 +128,7 @@ const sampleSummary: SpeechCacheLibrarySummary = {
       library: "papers",
       type: "pdf",
       readyForActiveConfig: false,
+      readyAnyConfig: false,
       unverified: false,
       running: true,
       cacheFiles: 20,
@@ -393,10 +402,11 @@ it("marks only active-config ready papers in PaperLibrary and filters with 仅�
   );
   await act(async () => Promise.resolve());
 
-  // Only the active-config complete paper gets the badge (not unverified cache).
+  // Only ready papers get the badge (not unverified cache), showing source & voice in tooltip.
   const badges = host.querySelectorAll("[data-speech-ready-badge]");
   expect(badges).toHaveLength(1);
   expect(badges[0].getAttribute("title")).toContain("Vivian");
+  expect(badges[0].getAttribute("title")).toContain("OpenAI 兼容");
   expect(host.textContent).toContain("Ready Paper Title");
   expect(host.textContent).toContain("Unverified Paper Title");
 

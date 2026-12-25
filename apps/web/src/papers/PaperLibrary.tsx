@@ -229,7 +229,10 @@ export function PaperLibrary({
       reverse,
     });
     return speechReadyOnly
-      ? base.filter((doc) => speechCacheByDoc.get(doc.id)?.readyForActiveConfig)
+      ? base.filter((doc) => {
+          const item = speechCacheByDoc.get(doc.id);
+          return !!(item?.readyAnyConfig || item?.readyForActiveConfig);
+        })
       : base;
   }, [
     documents,
@@ -912,7 +915,7 @@ export function PaperLibrary({
                   variant={speechReadyOnly ? "secondary" : "ghost"}
                   aria-pressed={speechReadyOnly}
                   aria-label={t("仅看已预下载")}
-                  title={t("仅看当前音色已预下载语音的论文")}
+                  title={t("仅看已预下载语音的论文")}
                   onClick={() => setSpeechReadyOnly((value) => !value)}
                 >
                   <Headphones className="size-3.5" />
@@ -1624,17 +1627,18 @@ function PaperRow({
         : statusLabels[doc.readingStatus]}
     </span>
   );
-  const speechBadge = speechCache?.readyForActiveConfig ? (
-    <Badge
-      variant="secondary"
-      data-speech-ready-badge
-      className="inline-flex shrink-0 items-center gap-1 text-[11px]"
-      title={formatSpeechReadyTooltip(speechCache, activeSpeechVoice)}
-    >
-      <Headphones className="size-3" />
-      <span>{t("已预下载")}</span>
-    </Badge>
-  ) : null;
+  const speechBadge =
+    speechCache?.readyAnyConfig || speechCache?.readyForActiveConfig ? (
+      <Badge
+        variant="secondary"
+        data-speech-ready-badge
+        className="inline-flex shrink-0 items-center gap-1 text-[11px]"
+        title={formatSpeechReadyTooltip(speechCache, activeSpeechVoice)}
+      >
+        <Headphones className="size-3" />
+        <span>{t("已预下载")}</span>
+      </Badge>
+    ) : null;
   const counts = (
     <>
       {!columns && <PaperProcessing doc={doc} job={job} />}

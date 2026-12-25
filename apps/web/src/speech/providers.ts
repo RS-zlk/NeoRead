@@ -96,6 +96,58 @@ export function needsSpeechSetup(saved: SpeechConfig) {
   );
 }
 
+export type SavedSpeechProfile = Pick<
+  SpeechConfig,
+  "provider" | "baseUrl" | "model" | "voice" | "hasKey" | "revision" | "recent"
+> & { isActive: boolean };
+
+export function isSavedSpeechProfileReady(
+  profile: Pick<
+    SpeechConfig,
+    "provider" | "baseUrl" | "model" | "voice" | "hasKey" | "revision"
+  >,
+) {
+  if (!profile.revision) return false;
+  if (systemSpeech(profile.provider))
+    return profile.provider === nativeProvider();
+  if (!profile.baseUrl.trim()) return false;
+  if (requiresKey(profile.provider, profile.baseUrl) && !profile.hasKey)
+    return false;
+  if (profile.provider !== "piper" && !profile.model.trim()) return false;
+  if (
+    (profile.provider === "openai" ||
+      profile.provider === "elevenlabs" ||
+      profile.provider === "kokoro") &&
+    !profile.voice.trim()
+  )
+    return false;
+  return true;
+}
+
+export function configuredSpeechProfiles(
+  config: SpeechConfig,
+): SavedSpeechProfile[] {
+  const list: SavedSpeechProfile[] = [];
+  const seen = new Set<Provider>();
+  const add = (
+    item: Pick<
+      SpeechConfig,
+      "provider" | "baseUrl" | "model" | "voice" | "hasKey" | "revision" | "recent"
+    >,
+    isActive: boolean,
+  ) => {
+    if (seen.has(item.provider)) return;
+    if (!isActive && !isSavedSpeechProfileReady(item)) return;
+    seen.add(item.provider);
+    list.push({ ...item, isActive });
+  };
+  add(config, true);
+  for (const profile of Object.values(config.profiles ?? {})) {
+    if (profile) add(profile, false);
+  }
+  return list;
+}
+
 export function changesSpeechService(
   current: SpeechConfig,
   next: SpeechUpdate,

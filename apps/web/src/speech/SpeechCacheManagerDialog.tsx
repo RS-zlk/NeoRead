@@ -82,18 +82,28 @@ export function speechScopeShortLabel(scope: SpeechPrefetchScope) {
   }
 }
 
-export function formatSpeechReadyTooltip(doc: SpeechCacheDocumentSummary, activeVoice?: string) {
-  const scopes = (doc.readyScopes ?? []).map((s) => speechScopeShortLabel(s)).join(" / ");
-  const matchingEntry = doc.entries.find(
-    (entry) => entry.matchesActiveConfig && entry.complete && entry.verified,
-  );
-  const voice = matchingEntry?.voice || activeVoice || "";
+export function formatSpeechReadyTooltip(
+  doc: SpeechCacheDocumentSummary,
+  activeVoice?: string,
+) {
+  const scopes = (doc.readyScopes ?? [])
+    .map((s) => speechScopeShortLabel(s))
+    .join(" / ");
+  const matchingEntry =
+    doc.entries.find(
+      (entry) => entry.matchesActiveConfig && entry.complete && entry.verified,
+    ) ?? doc.entries.find((entry) => entry.complete && entry.verified);
+  const provider = doc.readyProvider || matchingEntry?.provider || "";
+  const voice = doc.readyVoice || matchingEntry?.voice || activeVoice || "";
+  const source = [provider ? providerName(provider) : "", voice]
+    .filter(Boolean)
+    .join(" / ");
   const completed = doc.readyCompletedAt
     ? new Date(doc.readyCompletedAt).toLocaleString(locale())
     : "";
   return [
     t("已预下载，可离线朗读"),
-    voice ? t("音色：{{voice}}", { voice }) : "",
+    source ? t("来源：{{source}}", { source }) : "",
     scopes ? t("范围：{{scopes}}", { scopes }) : "",
     completed ? t("完成于：{{time}}", { time: completed }) : "",
   ]
@@ -267,7 +277,8 @@ export function SpeechCacheManagerDialog({
 
   const visibleDocs = useMemo(() => {
     const filtered = allDocs.filter((doc) => {
-      if (filter === "ready") return doc.readyForActiveConfig;
+      if (filter === "ready")
+        return doc.readyAnyConfig || doc.readyForActiveConfig;
       if (filter === "stale") return isDocumentStale(doc, staleDays, nowMs);
       return true;
     });
@@ -767,21 +778,29 @@ export function SpeechCacheManagerDialog({
                               >
                                 {doc.title}
                               </span>
-                              {doc.readyForActiveConfig && (
+                              {(doc.readyAnyConfig || doc.readyForActiveConfig) && (
                                 <Badge variant="secondary">
-                                  {t("当前可用")}
+                                  {doc.readyForActiveConfig
+                                    ? t("当前可用")
+                                    : [
+                                        doc.readyProvider
+                                          ? providerName(doc.readyProvider)
+                                          : t("已预下载"),
+                                        doc.readyVoice,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ")}
                                 </Badge>
                               )}
                               {doc.unverified && (
                                 <Badge variant="outline">{t("未核验")}</Badge>
                               )}
-                              {!doc.readyForActiveConfig &&
+                              {!doc.readyAnyConfig &&
+                                !doc.readyForActiveConfig &&
                                 !doc.unverified &&
                                 hasEntries && (
                                   <Badge variant="outline">
-                                    {doc.entries.some((e) => e.matchesActiveConfig)
-                                      ? t("部分缓存")
-                                      : t("其他音色")}
+                                    {t("部分缓存")}
                                   </Badge>
                                 )}
                               {doc.running && (

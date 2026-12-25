@@ -48,11 +48,12 @@ export function estimateSpeechPayloadBytes(
   revision: string,
   texts: string[],
   scope?: SpeechPrefetchScope,
+  provider?: string,
 ) {
-  const payload = scope
-    ? JSON.stringify({ revision, scope, texts })
-    : JSON.stringify({ revision, texts });
-  return new TextEncoder().encode(payload).byteLength;
+  const body: Record<string, unknown> = { revision, texts };
+  if (scope) body.scope = scope;
+  if (provider) body.provider = provider;
+  return new TextEncoder().encode(JSON.stringify(body)).byteLength;
 }
 
 export function formatSpeechBytes(bytes: number) {

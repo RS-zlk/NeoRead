@@ -736,6 +736,78 @@ it("renders compact progress bar without noisy filler text and supports per-voic
   expect(saveSpy).not.toHaveBeenCalled();
 });
 
+it("allows choosing another saved provider per document without modifying global speech config", async () => {
+  const multiProviderConfig: SpeechConfig = {
+    provider: "openai",
+    baseUrl: "http://127.0.0.1:8000/v1",
+    model: "qwen3-tts-0.6b",
+    voice: "Vivian",
+    hasKey: false,
+    revision: "rev-multi",
+    profiles: {
+      fish: {
+        provider: "fish",
+        baseUrl: "https://api.fish.audio",
+        model: "s3-pro",
+        voice: "fish-voice-1",
+        hasKey: true,
+        revision: "rev-fish-old",
+        recent: [{ id: "fish-voice-1", name: "Fish 女声" }],
+      },
+    },
+  };
+  const saveSpy = vi.spyOn(api, "saveSpeechConfig");
+
+  await act(async () =>
+    root.render(
+      <SpeechPrefetchPanel
+        documentId="doc-multi"
+        config={multiProviderConfig}
+      />,
+    ),
+  );
+  await act(async () => Promise.resolve());
+
+  // Default check uses active provider (omits provider override).
+  expect(api.checkSpeechCache).toHaveBeenLastCalledWith(
+    "doc-multi",
+    { revision: "rev-multi", texts: ["第一段译文。"] },
+    expect.any(AbortSignal),
+  );
+
+  // Open source selector and switch to Fish Audio.
+  const sourceTrigger = host.querySelector<HTMLElement>(
+    '[aria-label="合成来源"]',
+  )!;
+  expect(sourceTrigger).not.toBeNull();
+  await act(async () => sourceTrigger.click());
+  const fishOption = [...document.querySelectorAll('[role="option"]')].find(
+    (el) => el.textContent?.includes("Fish Audio"),
+  ) as HTMLElement;
+  expect(fishOption).toBeDefined();
+  await act(async () => {
+    fishOption.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    fishOption.click();
+  });
+  await act(async () => Promise.resolve());
+
+  // Cache check and start request now carry provider: "fish" without calling saveSpeechConfig.
+  expect(api.checkSpeechCache).toHaveBeenLastCalledWith(
+    "doc-multi",
+    { revision: "rev-multi", provider: "fish", texts: ["第一段译文。"] },
+    expect.any(AbortSignal),
+  );
+  await act(async () => findButton("开始预下载")!.click());
+  expect(api.startSpeechPrefetch).toHaveBeenLastCalledWith("doc-multi", {
+    revision: "rev-multi",
+    scope: "translation",
+    provider: "fish",
+    completeDocument: false,
+    texts: ["第一段译文。"],
+  });
+  expect(saveSpy).not.toHaveBeenCalled();
+});
+
 it("keeps ReadAloud and reopened panel consistent across rapid close/reopen with out-of-order responses", async () => {
   const handle = createRef<ReadAloudHandle>();
   const reader = {

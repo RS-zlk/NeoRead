@@ -52,7 +52,13 @@ import {
   resolveDocumentSpeechReflow,
   type CollectedSpeechTexts,
 } from "./prefetch";
-import { needsSpeechSetup, providers } from "./providers";
+import {
+  configuredSpeechProfiles,
+  isSavedSpeechProfileReady,
+  providers,
+  type Provider,
+  type SavedSpeechProfile,
+} from "./providers";
 import { SpeechSettings } from "./SpeechSettings";
 
 export function speechPrefetchScopeLabel(scope: SpeechPrefetchScope) {
@@ -66,12 +72,17 @@ export function speechPrefetchScopeLabel(scope: SpeechPrefetchScope) {
   }
 }
 
-function voiceSummary(config: SpeechConfig) {
+function voiceSummary(
+  config: Pick<
+    SpeechConfig,
+    "provider" | "model" | "voice" | "recent"
+  >,
+) {
   const provider = providers[config.provider].name();
   const voiceName = config.recent?.find((item) => item.id === config.voice)?.name;
   const parts = [provider];
-  if (config.model) parts.push(config.model);
   if (config.voice) parts.push(voiceName || config.voice);
+  else if (config.model) parts.push(config.model);
   return parts.join(" · ");
 }
 
@@ -129,8 +140,21 @@ export function SpeechPrefetchPanel({
   >();
   const [actionError, setActionError] = useState("");
   const [refreshTick, setRefreshTick] = useState(0);
+  const [chosenProvider, setChosenProvider] = useState<Provider | undefined>();
 
   const activeConfig = externalConfig ?? loadedConfig;
+  const savedProfiles: SavedSpeechProfile[] = activeConfig
+    ? configuredSpeechProfiles(activeConfig)
+    : [];
+  const selectedProfile =
+    (chosenProvider &&
+      savedProfiles.find((item) => item.provider === chosenProvider)) ||
+    savedProfiles[0];
+  const selectedProvider = selectedProfile?.provider;
+  const providerOverride =
+    activeConfig && selectedProvider && selectedProvider !== activeConfig.provider
+      ? selectedProvider
+      : undefined;
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
   const onMutationStartRef = useRef(onMutationStart);
@@ -334,6 +358,8 @@ export function SpeechPrefetchPanel({
         setCollected(nextCollected);
         if (
           !activeConfig?.revision ||
+          !selectedProfile ||
+          !isSavedSpeechProfileReady(selectedProfile) ||
           nextCollected.texts.length === 0 ||
           nextCollected.texts.length > maxSpeechPrefetchTexts
         ) {
@@ -345,6 +371,7 @@ export function SpeechPrefetchPanel({
             activeConfig.revision,
             nextCollected.texts,
             scope,
+            providerOverride,
           ) > maxSpeechPrefetchBytes
         ) {
           setInspecting(false);
@@ -352,7 +379,11 @@ export function SpeechPrefetchPanel({
         }
         const nextCheck = await api.checkSpeechCache(
           documentId,
-          { revision: activeConfig.revision, texts: nextCollected.texts },
+          {
+            revision: activeConfig.revision,
+            ...(providerOverride ? { provider: providerOverride } : {}),
+            texts: nextCollected.texts,
+          },
           controller.signal,
         );
         if (controller.signal.aborted || seq !== checkSeq.current) return;
@@ -405,6 +436,7 @@ export function SpeechPrefetchPanel({
     reflow,
     pagesTotal,
     activeConfig?.revision,
+    selectedProvider,
     isRunning,
     editingSettings,
     refreshTick,
@@ -466,6 +498,7 @@ export function SpeechPrefetchPanel({
       const started = await api.startSpeechPrefetch(targetDocId, {
         revision: activeConfig.revision,
         scope,
+        ...(providerOverride ? { provider: providerOverride } : {}),
         completeDocument,
         texts: collected.texts,
       });
@@ -607,7 +640,8 @@ export function SpeechPrefetchPanel({
     );
   }
 
-  const setupNeeded = needsSpeechSetup(activeConfig);
+  const setupNeeded =
+    !selectedProfile || !isSavedSpeechProfileReady(selectedProfile);
   const cacheFiles = isRunning
     ? (status?.cacheFiles ?? check?.cacheFiles ?? 0)
     : (check?.cacheFiles ?? status?.cacheFiles ?? 0);
@@ -630,8 +664,12 @@ export function SpeechPrefetchPanel({
     !tooMany &&
     totalTexts > 0 &&
     !!activeConfig.revision &&
-    estimateSpeechPayloadBytes(activeConfig.revision, collected!.texts, scope) >
-      maxSpeechPrefetchBytes;
+    estimateSpeechPayloadBytes(
+      activeConfig.revision,
+      collected!.texts,
+      scope,
+      providerOverride,
+    ) > maxSpeechPrefetchBytes;
   const checkedTotal = check?.total ?? totalTexts;
   const missingCount = check ? check.missing : totalTexts;
   const cachedInScope = check ? check.cached : 0;
@@ -678,10 +716,60 @@ export function SpeechPrefetchPanel({
         </SelectContent>
       </Select>
 
-      <div className="flex items-center justify-between gap-2 text-muted-foreground">
-        <span className="truncate" title={voiceSummary(activeConfig)}>
-          {setupNeeded ? t("尚未完成朗读服务配置") : voiceSummary(activeConfig)}
-        </span>
+      <div className="flex items-center gap-1.5 text-muted-foreground">
+        {savedProfiles.length > 1 && !setupNeeded ? (
+          <Select
+            value={
+              isRunning && status?.provider
+                ? status.provider
+                : (selectedProvider ?? activeConfig.provider)
+            }
+            disabled={isRunning || !!busyAction}
+            onValueChange={(value) => {
+              if (!value) return;
+              setChosenProvider(value as Provider);
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              aria-label={t("合成来源")}
+              className="min-w-0 flex-1 text-xs"
+            >
+              <SelectValue className="min-w-0">
+                <span className="truncate">
+                  {isRunning && status?.provider
+                    ? [
+                        status.provider in providers
+                          ? providers[status.provider as Provider].name()
+                          : status.provider,
+                        status.voice || status.model,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : voiceSummary(selectedProfile)}
+                </span>
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent align="start" alignItemWithTrigger={false}>
+              {savedProfiles.map((item) => (
+                <SelectItem key={item.provider} value={item.provider}>
+                  <span className="truncate">{voiceSummary(item)}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <span
+            className="min-w-0 flex-1 truncate"
+            title={
+              selectedProfile ? voiceSummary(selectedProfile) : undefined
+            }
+          >
+            {setupNeeded
+              ? t("尚未完成朗读服务配置")
+              : voiceSummary(selectedProfile)}
+          </span>
+        )}
         {(onOpenSettings || allowInlineSettings) && (
           <Button
             size="xs"

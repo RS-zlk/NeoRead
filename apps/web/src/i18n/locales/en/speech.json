@@ -205,5 +205,8 @@
   "新合成 {{count}} 句": "Synthesized {{count}}",
   "复用 {{count}} 句": "Reused {{count}}",
   "请先完成朗读服务配置。": "Configure a speech provider first.",
-  "管理本机语音缓存与朗读设置": "Manage local speech cache and settings"
+  "管理本机语音缓存与朗读设置": "Manage local speech cache and settings",
+  "合成来源": "Speech source",
+  "来源：{{source}}": "Source: {{source}}",
+  "仅看已预下载语音的论文": "Show only papers with pre-downloaded audio"
 }
