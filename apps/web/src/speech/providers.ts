@@ -71,6 +71,15 @@ export function localSpeech(provider: Provider) {
   );
 }
 
+export function isLoopbackSpeechURL(baseUrl: string) {
+  try {
+    const host = new URL(baseUrl.trim()).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 export function requiresKey(provider: Provider, baseUrl: string) {
   return (
     provider === "fish" ||
@@ -158,5 +167,53 @@ export function useSpeechModels(
     loading: !!query && !live,
     refresh: query ? () => setAttempt((count) => count + 1) : undefined,
     origin,
+  };
+}
+
+export function useSpeechVoices(
+  draft: Draft,
+  hasKey: boolean,
+  confirmed: boolean,
+) {
+  const { provider, revision, key } = draft;
+  const baseUrl = endpoint(draft.baseUrl);
+  const supported = provider === "openai" || provider === "kokoro";
+  const missingKey =
+    supported &&
+    requiresKey(provider, baseUrl) &&
+    !(key === undefined ? hasKey : key.trim());
+  const [attempt, setAttempt] = useState(0);
+  const query = useMemo(
+    () =>
+      supported &&
+      confirmed &&
+      baseUrl &&
+      !missingKey &&
+      typeof api.speechVoices === "function"
+        ? { provider, baseUrl, revision, key }
+        : null,
+    [provider, baseUrl, revision, key, supported, confirmed, missingKey, attempt],
+  );
+  const [result, setResult] = useState<{
+    query: typeof query;
+    voices: SpeechOption[];
+  }>();
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    const finish = (voices: SpeechOption[]) => {
+      if (!controller.signal.aborted) setResult({ query, voices });
+    };
+    void api.speechVoices(query, controller.signal).then(
+      ({ voices }) => finish(voices ?? []),
+      () => finish([]),
+    );
+    return () => controller.abort();
+  }, [query]);
+  const live = result?.query === query ? result.voices : undefined;
+  return {
+    voices: live ?? [],
+    loading: !!query && !live,
+    refresh: query ? () => setAttempt((count) => count + 1) : undefined,
   };
 }

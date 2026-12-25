@@ -172,9 +172,14 @@ it("defaults to translation scope, checks local cache, and starts/cancels prefet
   expect(api.startSpeechPrefetch).toHaveBeenCalledWith("doc-1", {
     revision: "rev-1",
     scope: "translation",
+    completeDocument: false,
     texts: ["第一段译文。"],
   });
   expect(host.textContent).toContain("正在预下载…");
+  // Clear button must stay disabled while running and contain no live digits.
+  const clearWhileRunning = findButton("清空缓存")!;
+  expect(clearWhileRunning.disabled).toBe(true);
+  expect(clearWhileRunning.textContent?.trim()).toBe("清空缓存");
   expect(onStatusChange).toHaveBeenCalledWith(
     expect.objectContaining({ state: "running" }),
   );
@@ -200,11 +205,13 @@ it("disables download when everything is cached and clears cache cleanly", async
   await act(async () => Promise.resolve());
 
   expect(host.textContent).toContain("全部 1 句已缓存");
+  expect(host.textContent).toContain("已缓存 3 句 · 3.0 KB");
   const doneBtn = findButton("已全部缓存")!;
   expect(doneBtn.disabled).toBe(true);
 
-  const clearBtn = findButton("清空缓存（3 句 · 3.0 KB）")!;
+  const clearBtn = findButton("清空缓存")!;
   expect(clearBtn).toBeDefined();
+  expect(clearBtn.disabled).toBe(false);
   await act(async () => clearBtn.click());
   expect(api.clearSpeechCache).toHaveBeenCalledWith("doc-1");
 });
@@ -581,9 +588,11 @@ it("reports trailing unparsed pages and unknown total pages honestly, and shows 
     ),
   );
   await act(async () => Promise.resolve());
-  expect(findButton("清理残留缓存（512 B）")).toBeDefined();
+  expect(host.textContent).toContain("残留缓存 · 512 B");
+  expect(findButton("清理残留")?.disabled).toBe(false);
 
-  // While running, prefer status cacheFiles/cacheBytes over stale check (0).
+  // While running, prefer status cacheFiles/cacheBytes over stale check (0),
+  // keep numbers in the dedicated summary row (tabular-nums), and disable Clear.
   vi.mocked(api.checkSpeechCache).mockResolvedValueOnce({
     total: 2,
     cached: 0,
@@ -619,7 +628,59 @@ it("reports trailing unparsed pages and unknown total pages honestly, and shows 
   );
   await act(async () => Promise.resolve());
   await act(async () => findButton("开始预下载")!.click());
-  expect(host.textContent).toContain("清空缓存（1 句 · 2.0 KB）");
+  const summaryRow = host.querySelector("[data-speech-cache-summary]")!;
+  expect(summaryRow.textContent).toContain("已缓存 1 句 · 2.0 KB");
+  expect(findButton("清空缓存")?.disabled).toBe(true);
+});
+
+it("shows loopback forwarding notice and loads OpenAI-compatible server voices without overwriting user voice", async () => {
+  const qwenConfig: SpeechConfig = {
+    provider: "openai",
+    baseUrl: "http://127.0.0.1:8000/v1",
+    model: "qwen3-tts-0.6b",
+    voice: "Vivian",
+    hasKey: false,
+    revision: "rev-qwen",
+  };
+  vi.spyOn(api, "speechModels").mockResolvedValue({
+    models: [{ id: "qwen3-tts-0.6b" }],
+  });
+  vi.spyOn(api, "speechVoices").mockResolvedValue({
+    voices: [
+      { id: "Vivian", name: "Vivian" },
+      { id: "Serena", name: "Serena" },
+    ],
+  });
+  vi.mocked(api.speechConfig).mockResolvedValue(qwenConfig);
+
+  await act(async () =>
+    root.render(
+      <SpeechPrefetchPanel
+        documentId="doc-qwen"
+        config={qwenConfig}
+        allowInlineSettings
+      />,
+    ),
+  );
+  await act(async () => Promise.resolve());
+
+  expect(host.textContent).toContain("请求经本机地址转发，计费取决于上游服务");
+  expect(host.textContent).not.toContain("可能产生费用");
+
+  await act(async () => findButton("朗读设置")!.click());
+  await act(async () => Promise.resolve());
+  expect(api.speechVoices).toHaveBeenCalledWith(
+    expect.objectContaining({
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    }),
+    expect.any(AbortSignal),
+  );
+  expect(host.querySelector('[aria-label="服务音色"]')).not.toBeNull();
+  expect(
+    host.querySelector<HTMLInputElement>('input[aria-label="音色 ID"]')?.value,
+  ).toBe("Vivian");
+  expect(host.textContent).toContain("请求经本机地址转发，计费取决于上游服务。");
 });
 
 it("keeps ReadAloud and reopened panel consistent across rapid close/reopen with out-of-order responses", async () => {

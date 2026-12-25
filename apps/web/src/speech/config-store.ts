@@ -34,6 +34,40 @@ let configEpoch = 0;
 let latestConfig: SpeechConfig | undefined;
 let configUnconfirmed = false;
 const configListeners = new Set<ConfigListener>();
+const playingDocumentCounts = new Map<string, number>();
+const playingListeners = new Set<() => void>();
+
+export function addPlayingSpeechDocument(documentId: string) {
+  if (!documentId) return;
+  const prev = playingDocumentCounts.get(documentId) ?? 0;
+  playingDocumentCounts.set(documentId, prev + 1);
+  if (prev === 0) {
+    for (const listener of playingListeners) listener();
+  }
+}
+
+export function removePlayingSpeechDocument(documentId: string) {
+  if (!documentId) return;
+  const prev = playingDocumentCounts.get(documentId) ?? 0;
+  if (prev <= 1) {
+    if (playingDocumentCounts.delete(documentId)) {
+      for (const listener of playingListeners) listener();
+    }
+  } else {
+    playingDocumentCounts.set(documentId, prev - 1);
+  }
+}
+
+export function getPlayingSpeechDocumentIds(): string[] {
+  return [...playingDocumentCounts.keys()];
+}
+
+export function subscribePlayingSpeechDocuments(listener: () => void) {
+  playingListeners.add(listener);
+  return () => {
+    playingListeners.delete(listener);
+  };
+}
 
 export function isSpeechConfigConflict(cause: unknown): boolean {
   return (

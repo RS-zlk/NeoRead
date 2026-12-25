@@ -15,6 +15,7 @@ import {
   X,
   CirclePlus,
   Hammer,
+  Headphones,
 } from "lucide-react";
 import { version } from "../../desktop/package.json";
 import { api, RequestError } from "@neoread/api";
@@ -97,6 +98,7 @@ import { applyDocumentTheme, useResolvedTheme } from "./appearance";
 import { LibraryFilterBar, LibraryTagFilters } from "./DocumentManagement";
 import { TagBoards } from "./TagBoards";
 import { LibraryDocuments } from "./LibraryDocuments";
+import { SpeechCacheManagerDialog } from "./speech/SpeechCacheManagerDialog";
 import { useScrollMemoryOn } from "./panel-memory";
 import { BookDetail, saveBookDetailWidth } from "./BookDetail";
 import { DetailSheet } from "./DetailSheet";
@@ -227,6 +229,7 @@ export function App() {
   // Closing the workbench unmounts its panel, not its unsent drafts.
   const [composerStore] = useState(createWorkbenchComposerStore);
   const [importingPaper, setImportingPaper] = useState(false);
+  const [speechManagerOpen, setSpeechManagerOpen] = useState(false);
   const [nav, setNav] = useState(true);
   useShortcut("libraryLeft", () => setNav((value) => !value), libraryActive);
   useShortcut("search", () => setCommand(true), libraryActive);
@@ -892,6 +895,15 @@ export function App() {
                         onViewChange={setLibraryView}
                         count={filtered.length}
                       />
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={t("语音缓存与设置")}
+                        title={t("管理已缓存语音与朗读设置")}
+                        onClick={() => setSpeechManagerOpen(true)}
+                      >
+                        <Headphones className="size-4" />
+                      </Button>
                       <LibraryBatchButton
                         active={editingLibrary}
                         disabled={!filtered.length && !editingLibrary}
@@ -1178,6 +1190,11 @@ export function App() {
         <PrimaryLanguageDialog
           open={settingsHydrated && !theme.primaryLanguage}
           onChoose={choosePrimaryLanguage}
+        />
+        <SpeechCacheManagerDialog
+          open={speechManagerOpen}
+          initialTab="cache"
+          onClose={() => setSpeechManagerOpen(false)}
         />
         {!window.neoreadDesktop?.setCitationVisible && <CiteHost />}
         <NoteImagePreviewHost />

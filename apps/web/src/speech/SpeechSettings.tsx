@@ -13,11 +13,13 @@ import {
 import { t } from "../i18n";
 import {
   endpoint,
+  isLoopbackSpeechURL,
   localSpeech,
   nativeProvider,
   providers,
   systemSpeech,
   useSpeechModels,
+  useSpeechVoices,
   type Provider,
   type Draft,
 } from "./providers";
@@ -117,6 +119,12 @@ export function SpeechSettings({
     keepKey,
     confirmed,
   );
+  const {
+    voices: serviceVoices,
+    loading: voicesLoading,
+    refresh: refreshVoices,
+  } = useSpeechVoices(draft, keepKey, confirmed);
+  const loopbackEndpoint = !system && !local && isLoopbackSpeechURL(baseUrl);
   const invalid =
     (required && !voice.trim()) ||
     (options.length > 0 && !model.trim()) ||
@@ -253,11 +261,41 @@ export function SpeechSettings({
         </div>
       )}
       <div className="grid gap-1 text-xs">
-        {system
-          ? t("音色名称（可选）")
-          : required
-            ? t("音色 ID")
-            : t("音色 ID（可选）")}
+        <div className="flex flex-wrap items-center gap-1">
+          <span>
+            {system
+              ? t("音色名称（可选）")
+              : required
+                ? t("音色 ID")
+                : t("音色 ID（可选）")}
+          </span>
+          {refreshVoices && (
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={t("刷新音色")}
+              title={t("刷新音色")}
+              disabled={voicesLoading}
+              onClick={refreshVoices}
+            >
+              <RefreshCw
+                className={voicesLoading ? "motion-safe:animate-spin" : ""}
+              />
+            </Button>
+          )}
+        </div>
+        {!!serviceVoices.length && (
+          <SpeechSelect
+            label={t("服务音色")}
+            value={
+              serviceVoices.some((item) => item.id === voice.trim())
+                ? voice.trim()
+                : undefined
+            }
+            options={serviceVoices}
+            onChange={selectVoice}
+          />
+        )}
         <div className="flex gap-1.5">
           <Input
             aria-label={system ? t("音色名称（可选）") : t("音色 ID")}
@@ -302,9 +340,11 @@ export function SpeechSettings({
             ? t("使用本机已安装的音色，如 Tingting 或 Samantha，无需密钥。")
             : local
               ? t("请先在本机启动语音服务，文字只发送到本机地址。")
-              : t(
-                  "密钥保存在本机书库。试听和朗读会向此地址发送文字，可能产生费用。",
-                )}
+              : loopbackEndpoint
+                ? t("请求经本机地址转发，计费取决于上游服务。")
+                : t(
+                    "密钥保存在本机书库。试听和朗读会向此地址发送文字，可能产生费用。",
+                  )}
       </p>
       {playing && (
         <p className="text-xs text-muted-foreground">

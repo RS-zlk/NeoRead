@@ -47,6 +47,7 @@ import {
   SelectValue,
 } from "@neoread/ui/components/select";
 import { t } from "../i18n";
+import { notifySpeechCacheChanged } from "./cache-store";
 import { SpeechPlayer, type Playback } from "./player";
 import {
   bumpSpeechConfigEpoch,
@@ -573,6 +574,8 @@ export function ReadAloud({
           applyPrefetchStatus(next, seq);
           if (next.state === "running") {
             timer = window.setTimeout(poll, 2000);
+          } else {
+            notifySpeechCacheChanged();
           }
         })
         .catch(() => {

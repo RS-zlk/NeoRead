@@ -1,7 +1,11 @@
 import { api, reportDiagnostic, RequestError } from "@neoread/api";
 import type { ReaderAdapter, SpeechAnchor } from "@neoread/core";
 import { t } from "../i18n";
-import { isSpeechConfigConflict } from "./config-store";
+import {
+  addPlayingSpeechDocument,
+  isSpeechConfigConflict,
+  removePlayingSpeechDocument,
+} from "./config-store";
 import {
   pdfSpeech,
   speechParts,
@@ -40,6 +44,7 @@ export class SpeechPlayer {
   private paused = false;
   private errored = false;
   private started = false;
+  private trackedPlayingDocId?: string;
   private clip?: SpeechPart;
   private highlighted = false;
   private activeParagraph?: SpeechAnchor;
@@ -676,8 +681,22 @@ export class SpeechPlayer {
     return audio;
   }
 
+  private setTrackedPlaying(active: boolean) {
+    const docId =
+      active && "reader" in this.source ? this.source.documentId : undefined;
+    if (this.trackedPlayingDocId === docId) return;
+    if (this.trackedPlayingDocId) {
+      removePlayingSpeechDocument(this.trackedPlayingDocId);
+    }
+    this.trackedPlayingDocId = docId;
+    if (docId) {
+      addPlayingSpeechDocument(docId);
+    }
+  }
+
   private release() {
     this.playAttempt++;
+    this.setTrackedPlaying(false);
     if (!this.audio) return;
     this.audio.onended = this.audio.onerror = null;
     this.audio.pause();
@@ -1021,6 +1040,7 @@ export class SpeechPlayer {
     this.playAttempt++;
     if (!this.audio) this.generation++;
     this.audio?.pause();
+    this.setTrackedPlaying(false);
     this.cancelPending();
     this.notify({ status: "paused", index: this.index, part: this.clip });
   }
@@ -1078,6 +1098,7 @@ export class SpeechPlayer {
         if (this.paused || this.audio !== audio) audio.pause();
         return;
       }
+      this.setTrackedPlaying(true);
       this.notify({ status: "playing", index: this.index, part: this.clip });
       if (!this.started) {
         this.started = true;

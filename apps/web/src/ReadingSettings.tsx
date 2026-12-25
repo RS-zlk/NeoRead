@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { t } from "./i18n";
+import { Button } from "@neoread/ui/components/button";
 import { Slider } from "@neoread/ui/components/slider";
 import { Switch } from "@neoread/ui/components/switch";
 import {
@@ -20,6 +22,7 @@ import { OCRSettings } from "./OCRSettings";
 import { SelectionToolsSetting } from "./SelectionToolsSetting";
 import { normalizeSpeechPrefetchScope } from "./speech/prefetch";
 import { speechPrefetchScopeLabel } from "./speech/SpeechPrefetchPanel";
+import { SpeechCacheManagerDialog } from "./speech/SpeechCacheManagerDialog";
 import { useReaderStore } from "./store";
 
 const positionLabels: Record<AnnotationToolbarPosition, () => string> = {
@@ -32,6 +35,9 @@ const positionLabels: Record<AnnotationToolbarPosition, () => string> = {
 /** The 阅读 tab of the settings dialog. */
 export function ReadingSettings({ open }: { open: boolean }) {
   const { theme, setTheme } = useReaderStore();
+  const [speechManagerTab, setSpeechManagerTab] = useState<
+    "cache" | "settings" | null
+  >(null);
   return (
     <>
       <section
@@ -204,6 +210,35 @@ export function ReadingSettings({ open }: { open: boolean }) {
             </SelectContent>
           </Select>
         </div>
+        <div className="flex items-center justify-between gap-4 text-sm">
+          <div>
+            <span>{t("语音缓存与设置")}</span>
+            <p className="text-xs text-muted-foreground">
+              {t("集中查看或手动批量清理已下载音频，并调整朗读服务与音色。")}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setSpeechManagerTab("cache")}
+            >
+              {t("已缓存音频")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setSpeechManagerTab("settings")}
+            >
+              {t("朗读设置")}
+            </Button>
+          </div>
+        </div>
+        <SpeechCacheManagerDialog
+          open={speechManagerTab !== null}
+          initialTab={speechManagerTab ?? "cache"}
+          onClose={() => setSpeechManagerTab(null)}
+        />
         <div className="flex items-center justify-between gap-4 text-sm">
           <span>{t("点击段落聚焦")}</span>
           <Switch

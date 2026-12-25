@@ -36,8 +36,10 @@ import {
   CircleHelp,
   RefreshCw,
   Trash2,
+  Headphones,
+  AudioLines,
 } from "lucide-react";
-import { api } from "@neoread/api";
+import { api, type SpeechCacheDocumentSummary } from "@neoread/api";
 import { DocumentBatchBar } from "../DocumentBatchBar";
 import type {
   Document,
@@ -126,6 +128,11 @@ import { PaperDetail } from "./PaperDetail";
 import { DetailSheet, useClickIntent } from "../DetailSheet";
 import { ExportDocumentDialog } from "../ExportDocumentDialog";
 import { SpeechPrefetchDialog } from "../speech/SpeechPrefetchPanel";
+import {
+  SpeechCacheManagerDialog,
+  formatSpeechReadyTooltip,
+} from "../speech/SpeechCacheManagerDialog";
+import { useSpeechCacheSummary } from "../speech/cache-store";
 import { processingPagesTotal } from "../speech/prefetch";
 import { PaperMenuItems, type PaperMenuActions } from "./PaperMenu";
 import { CategoryDialog } from "./CategoryDialog";
@@ -208,30 +215,36 @@ export function PaperLibrary({
     if (selectedAttachment && selectedAttachment.documentId !== selectedId)
       useAttachments.setState({ selected: null });
   }, [selectedId, selectedAttachment]);
-  const visible = useMemo(
-    () =>
-      view === "trash"
-        ? []
-        : filterPapers(documents, view, query, sort, jobs, {
-            subcategories: prefs.subcategoryItems !== false,
-            smart: prefs.smartCategories,
-            notDuplicates: prefs.notDuplicates,
-            tagFilter,
-            reverse,
-          }),
-    [
-      documents,
-      view,
-      query,
+  const [speechReadyOnly, setSpeechReadyOnly] = useState(false);
+  const [speechManagerOpen, setSpeechManagerOpen] = useState(false);
+  const { summary: speechSummary, byDocumentId: speechCacheByDoc } =
+    useSpeechCacheSummary(view !== "trash");
+  const visible = useMemo(() => {
+    if (view === "trash") return [];
+    const base = filterPapers(documents, view, query, sort, jobs, {
+      subcategories: prefs.subcategoryItems !== false,
+      smart: prefs.smartCategories,
+      notDuplicates: prefs.notDuplicates,
       tagFilter,
-      sort,
-      jobs,
-      prefs.subcategoryItems,
-      prefs.smartCategories,
-      prefs.notDuplicates,
       reverse,
-    ],
-  );
+    });
+    return speechReadyOnly
+      ? base.filter((doc) => speechCacheByDoc.get(doc.id)?.readyForActiveConfig)
+      : base;
+  }, [
+    documents,
+    view,
+    query,
+    tagFilter,
+    sort,
+    jobs,
+    prefs.subcategoryItems,
+    prefs.smartCategories,
+    prefs.notDuplicates,
+    reverse,
+    speechReadyOnly,
+    speechCacheByDoc,
+  ]);
   const [exportDocuments, setExportDocuments] = useState<Document[] | null>(
     null,
   );
@@ -662,13 +675,17 @@ export function PaperLibrary({
     <div className="empty-state">
       <h2>{documents.length ? t("没有符合条件的论文") : t("暂无论文")}</h2>
       {documents.length > 0 &&
-        (query || view !== "all" || tagFilter.tags.length > 0) && (
+        (query ||
+          view !== "all" ||
+          tagFilter.tags.length > 0 ||
+          speechReadyOnly) && (
           <Button
             variant="outline"
             onClick={() => {
               ui.setQuery("");
               ui.setView("all");
               ui.setTagFilter({ ...tagFilter, tags: [] });
+              setSpeechReadyOnly(false);
             }}
           >
             {t("显示全部论文")}
@@ -692,6 +709,8 @@ export function PaperLibrary({
         onToggleAttachments={() => toggleAttachments(doc.id)}
         doc={doc}
         job={jobs.get(doc.id)}
+        speechCache={speechCacheByDoc.get(doc.id)}
+        activeSpeechVoice={speechSummary?.activeVoice}
         onSettings={onSettings}
         selected={
           !picking && (selectedId === doc.id || clickIntent.pending === doc.id)
@@ -887,13 +906,36 @@ export function PaperLibrary({
               </TabsList>
             </Tabs>
             {!graph && (
-              <LibraryBatchButton
-                active={picking}
-                disabled={!visible.length && !picking}
-                onToggle={() =>
-                  picking ? ui.stopPicking() : ui.startPicking()
-                }
-              />
+              <>
+                <Button
+                  size="sm"
+                  variant={speechReadyOnly ? "secondary" : "ghost"}
+                  aria-pressed={speechReadyOnly}
+                  aria-label={t("仅看已预下载")}
+                  title={t("仅看当前音色已预下载语音的论文")}
+                  onClick={() => setSpeechReadyOnly((value) => !value)}
+                >
+                  <Headphones className="size-3.5" />
+                  <span>{t("已预下载")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={t("语音缓存与设置")}
+                  title={t("管理已缓存语音与朗读设置")}
+                  onClick={() => setSpeechManagerOpen(true)}
+                >
+                  <AudioLines className="size-3.5" />
+                  <span>{t("语音缓存")}</span>
+                </Button>
+                <LibraryBatchButton
+                  active={picking}
+                  disabled={!visible.length && !picking}
+                  onToggle={() =>
+                    picking ? ui.stopPicking() : ui.startPicking()
+                  }
+                />
+              </>
             )}
           </div>
         )}
@@ -1204,6 +1246,11 @@ export function PaperLibrary({
           onClose={() => setPrefetchSpeechDoc(null)}
         />
       )}
+      <SpeechCacheManagerDialog
+        open={speechManagerOpen}
+        initialTab="cache"
+        onClose={() => setSpeechManagerOpen(false)}
+      />
       {exporting && (
         <CitationDialog
           docs={documents.filter((d) => exporting.ids.includes(d.id))}
@@ -1437,6 +1484,8 @@ const coverTone = (id: string) =>
 function PaperRow({
   doc,
   job,
+  speechCache,
+  activeSpeechVoice,
   selected,
   picking,
   picked,
@@ -1459,6 +1508,8 @@ function PaperRow({
 }: {
   doc: Document;
   job?: Processing;
+  speechCache?: SpeechCacheDocumentSummary;
+  activeSpeechVoice?: string;
   selected: boolean;
   picking: boolean;
   picked: boolean;
@@ -1573,6 +1624,17 @@ function PaperRow({
         : statusLabels[doc.readingStatus]}
     </span>
   );
+  const speechBadge = speechCache?.readyForActiveConfig ? (
+    <Badge
+      variant="secondary"
+      data-speech-ready-badge
+      className="inline-flex shrink-0 items-center gap-1 text-[11px]"
+      title={formatSpeechReadyTooltip(speechCache, activeSpeechVoice)}
+    >
+      <Headphones className="size-3" />
+      <span>{t("已预下载")}</span>
+    </Badge>
+  ) : null;
   const counts = (
     <>
       {!columns && <PaperProcessing doc={doc} job={job} />}
@@ -1774,6 +1836,7 @@ function PaperRow({
                   <div className="paper-table-title-stack">
                     <div className="paper-table-title-content">
                       {title}
+                      {speechBadge}
                       <PaperProcessing doc={doc} job={job} />
                     </div>
                     {translationLine}
@@ -1851,6 +1914,7 @@ function PaperRow({
             <div className="paper-card-titles">
               {title}
               {translationLine}
+              {speechBadge && <div className="mt-1">{speechBadge}</div>}
             </div>
             {authorLine}
             <div
@@ -1886,6 +1950,7 @@ function PaperRow({
               />
             </div>
             <div className="paper-row-meta">
+              {speechBadge}
               {counts}
               {status}
             </div>

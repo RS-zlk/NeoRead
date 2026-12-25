@@ -33,6 +33,7 @@ import {
 } from "@neoread/ui/components/select";
 import { t } from "../i18n";
 import { useReaderStore } from "../store";
+import { notifySpeechCacheChanged } from "./cache-store";
 import {
   getPendingSpeechSave,
   isSpeechConfigConflict,
@@ -51,7 +52,12 @@ import {
   resolveDocumentSpeechReflow,
   type CollectedSpeechTexts,
 } from "./prefetch";
-import { localSpeech, needsSpeechSetup, providers } from "./providers";
+import {
+  isLoopbackSpeechURL,
+  localSpeech,
+  needsSpeechSetup,
+  providers,
+} from "./providers";
 import { SpeechSettings } from "./SpeechSettings";
 
 export function speechPrefetchScopeLabel(scope: SpeechPrefetchScope) {
@@ -294,6 +300,7 @@ export function SpeechPrefetchPanel({
           if (next.state === "running") {
             timer = window.setTimeout(poll, 1000);
           } else {
+            notifySpeechCacheChanged();
             setRefreshTick((n) => n + 1);
           }
         })
@@ -456,11 +463,18 @@ export function SpeechPrefetchPanel({
     setBusyAction("start");
     setActionError("");
     try {
+      const completeDocument =
+        (scope === "source" || (collected.untranslatedBlocks ?? 0) === 0) &&
+        (scope === "translation" ||
+          ((collected.uncoveredPages ?? 0) === 0 &&
+            !collected.uncoveredPagesUnknown));
       const started = await api.startSpeechPrefetch(targetDocId, {
         revision: activeConfig.revision,
         scope,
+        completeDocument,
         texts: collected.texts,
       });
+      notifySpeechCacheChanged();
       if (mountedRef.current) {
         applyStatus(started, seq);
         if (started.state !== "running") setRefreshTick((n) => n + 1);
@@ -508,6 +522,7 @@ export function SpeechPrefetchPanel({
     setActionError("");
     try {
       const canceled = await api.cancelSpeechPrefetch(targetDocId);
+      notifySpeechCacheChanged();
       if (mountedRef.current) {
         applyStatus(canceled, seq);
         setRefreshTick((n) => n + 1);
@@ -537,6 +552,7 @@ export function SpeechPrefetchPanel({
     setActionError("");
     try {
       await api.clearSpeechCache(targetDocId);
+      notifySpeechCacheChanged();
       if (!mountedRef.current) {
         onMutationSettledRef.current?.(targetDocId);
         return;
@@ -773,7 +789,9 @@ export function SpeechPrefetchPanel({
               </p>
               {!localSpeech(activeConfig.provider) && (
                 <p className="text-muted-foreground">
-                  {t("将向所选语音 API 发送待下载句子，可能产生费用；已缓存句子自动跳过。")}
+                  {isLoopbackSpeechURL(activeConfig.baseUrl)
+                    ? t("请求经本机地址转发，计费取决于上游服务；已缓存句子自动跳过。")
+                    : t("将向所选语音 API 发送待下载句子，可能产生费用；已缓存句子自动跳过。")}
                 </p>
               )}
             </>
@@ -844,54 +862,61 @@ export function SpeechPrefetchPanel({
         </p>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-muted-foreground">
+      <div className="flex flex-col gap-2 border-t border-border/60 pt-2.5">
+        <div
+          className="flex min-h-4 items-center justify-between gap-2 text-muted-foreground tabular-nums"
+          data-speech-cache-summary
+        >
           {cacheFiles > 0 ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              className="h-6 px-1.5 text-muted-foreground hover:text-destructive"
-              disabled={!!busyAction}
-              onClick={() => void handleClear()}
-            >
-              <Trash2 className="size-3.5" />
-              {t("清空缓存（{{files}} 句 · {{size}}）", {
+            <span>
+              {t("已缓存 {{files}} 句 · {{size}}", {
                 files: cacheFiles,
                 size: formatSpeechBytes(diskBytes || cacheBytes),
               })}
-            </Button>
+            </span>
           ) : residualFiles > 0 || diskBytes > 0 ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              className="h-6 px-1.5 text-muted-foreground hover:text-destructive"
-              disabled={!!busyAction}
-              onClick={() => void handleClear()}
-            >
-              <Trash2 className="size-3.5" />
-              {t("清理残留缓存（{{size}}）", {
+            <span>
+              {t("残留缓存 · {{size}}", {
                 size: formatSpeechBytes(diskBytes),
               })}
-            </Button>
+            </span>
           ) : (
             <span>{t("本文暂无本地语音缓存")}</span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="grid grid-cols-2 gap-2">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="w-full justify-center whitespace-nowrap text-muted-foreground hover:text-destructive"
+            disabled={
+              isRunning ||
+              !!busyAction ||
+              (cacheFiles === 0 && residualFiles === 0 && diskBytes === 0)
+            }
+            onClick={() => void handleClear()}
+          >
+            <Trash2 className="size-3.5 shrink-0" />
+            {cacheFiles === 0 && (residualFiles > 0 || diskBytes > 0)
+              ? t("清理残留")
+              : t("清空缓存")}
+          </Button>
           {isRunning ? (
             <Button
               size="sm"
               variant="outline"
+              className="w-full justify-center whitespace-nowrap"
               disabled={busyAction === "cancel"}
               onClick={() => void handleCancel()}
             >
-              <Square className="size-3.5" />
+              <Square className="size-3.5 shrink-0" />
               {t("取消预下载")}
             </Button>
           ) : (
             <Button
               size="sm"
+              className="w-full justify-center whitespace-nowrap"
               disabled={
                 setupNeeded ||
                 inspecting ||
@@ -904,7 +929,7 @@ export function SpeechPrefetchPanel({
               }
               onClick={() => void handleStart()}
             >
-              <Download className="size-3.5" />
+              <Download className="size-3.5 shrink-0" />
               {allCached
                 ? partialSourceCoverage
                   ? t("已解析部分已缓存")
