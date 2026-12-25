@@ -339,3 +339,24 @@ func TestSpeechCancellation(t *testing.T) {
 		t.Fatal("speech outlived the player")
 	}
 }
+
+func TestSpeechVoiceCatalogFormatsAndLimits(t *testing.T) {
+	for _, raw := range []string{
+		`["Vivian",{"id":"Ryan"},"Ryan"]`,
+		`{"data":[{"id":"Vivian","name":"中文"},"Ryan","bad\nid",null,1]}`,
+		`{"voices":["Vivian","Ryan","bad\u0000id"]}`,
+	} {
+		got := catalogVoiceOptions([]byte(raw))
+		if len(got) != 2 || got[0].ID != "Vivian" || got[1].ID != "Ryan" {
+			t.Fatalf("voices: %+v", got)
+		}
+	}
+	rows := []string{strings.Repeat("a", 257)}
+	for i := 0; i < 310; i++ {
+		rows = append(rows, strings.Repeat("b", i/2+1)+string(rune('A'+i%2)))
+	}
+	raw, _ := json.Marshal(rows)
+	if got := catalogVoiceOptions(raw); len(got) != 300 || got[0].ID != "bA" {
+		t.Fatalf("voice limit/filter: %d", len(got))
+	}
+}

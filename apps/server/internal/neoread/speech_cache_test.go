@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1344,7 +1346,7 @@ func TestSpeechCacheStrictInputsFilesystemSafetyAndDocumentStates(t *testing.T) 
 func TestSpeechServicePoolPrioritizesLivePlaybackOverPrefetch(t *testing.T) {
 	s := testServer(t)
 	d := speechCacheDoc(t, s)
-	releaseFirstTwo := make(chan struct{})
+	releaseFirstTwo := make(chan struct{}, 2)
 	var entered atomic.Int32
 	var inFlight, maxInFlight atomic.Int32
 	orderMu := make(chan struct{}, 1)
@@ -1376,10 +1378,12 @@ func TestSpeechServicePoolPrioritizesLivePlaybackOverPrefetch(t *testing.T) {
 		_, _ = w.Write([]byte("ID3-prio-" + body.Input))
 	}))
 	defer upstream.Close()
+	defer close(releaseFirstTwo)
 	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", nil)
+	pool := s.speechPoolFor(cfg)
 
-	// Start a 3-sentence prefetch occupying both slots; sentence 3 waits at low priority.
-	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", []string{"pf-1", "pf-2", "pf-3"}); w.Code != 200 {
+	// Two workers on one document occupy both service slots.
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", []string{"pf-1", "pf-2"}); w.Code != 200 {
 		t.Fatalf("start prefetch: %d %s", w.Code, w.Body.String())
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -1390,25 +1394,34 @@ func TestSpeechServicePoolPrioritizesLivePlaybackOverPrefetch(t *testing.T) {
 		t.Fatalf("expected 2 concurrent prefetch workers, got %d", entered.Load())
 	}
 
+	other := speechCacheDocNamed(t, s, "queued")
+	if w := speechCacheStartPrefetch(t, s, other, cfg, "source", []string{"pf-3"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPool(t, pool, 2, 0, 1)
+
 	// Queue a canceled high-priority waiter to verify cancellation does not leak slots.
 	cancelCtx, cancelWait := context.WithCancel(t.Context())
 	canceledDone := speechRequestAsync(s, cancelCtx, speechCacheInput(t, cfg, d.ID, "canceled-live"))
-	time.Sleep(25 * time.Millisecond)
+	waitSpeechPool(t, pool, 2, 1, 1)
 	cancelWait()
 	<-canceledDone
+	waitSpeechPool(t, pool, 2, 0, 1)
 
 	// Queue a real high-priority live playback request while both slots are busy.
 	liveDone := speechRequestAsync(s, t.Context(), speechCacheInput(t, cfg, d.ID, "live-urgent"))
-	time.Sleep(35 * time.Millisecond)
-
-	// Release the first two prefetch requests -> live-urgent must run BEFORE pf-3.
-	close(releaseFirstTwo)
+	waitSpeechPool(t, pool, 2, 1, 1)
+	// Release only one slot so the observed request order is deterministic.
+	releaseFirstTwo <- struct{}{}
 	liveRec := <-liveDone
 	if liveRec.Code != 200 || liveRec.Body.String() != "ID3-prio-live-urgent" {
 		t.Fatalf("live playback failed: %d %s", liveRec.Code, liveRec.Body.String())
 	}
+	releaseFirstTwo <- struct{}{}
+	waitSpeechPrefetch(t, s, other.ID, "completed")
 	status := waitSpeechPrefetch(t, s, d.ID, "completed")
-	if status.Completed != 3 {
+	waitSpeechPool(t, pool, 0, 0, 0)
+	if status.Completed != 2 {
 		t.Fatalf("prefetch did not finish: %+v", status)
 	}
 	if maxInFlight.Load() > 2 {
@@ -1451,7 +1464,7 @@ func TestSpeechVoicesDiscoveryAndSilentFallback(t *testing.T) {
 	mode.Store(1)
 	fallbackRes := request(t, s, http.MethodPost, "/api/speech/voices", strings.NewReader(body))
 	var emptyCatalog speechVoiceCatalog
-	if fallbackRes.Code != 200 || json.Unmarshal(fallbackRes.Body.Bytes(), &emptyCatalog) != nil || len(emptyCatalog.Voices) != 0 {
+	if fallbackRes.Code != 200 || json.Unmarshal(fallbackRes.Body.Bytes(), &emptyCatalog) != nil || emptyCatalog.Voices == nil || len(emptyCatalog.Voices) != 0 {
 		t.Fatalf("expected silent empty voices on 404, got %d %s", fallbackRes.Code, fallbackRes.Body.String())
 	}
 
@@ -1580,6 +1593,12 @@ func TestSpeechCacheManifestSummaryAndIntegrity(t *testing.T) {
 	trashedSummary := getSummary()[docLegacy.ID]
 	if !trashedSummary.Trashed || trashedSummary.CacheFiles != 1 {
 		t.Fatalf("trashing cleared cache unexpectedly: %+v", trashedSummary)
+	}
+	if w := request(t, s, http.MethodDelete, "/api/documents/"+docLegacy.ID, nil); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+	if _, err := os.Lstat(filepath.Join(s.Store.Root, "cache", docLegacy.ID, "speech")); !os.IsNotExist(err) {
+		t.Fatalf("speech cache survived purge: %v", err)
 	}
 }
 
@@ -1748,5 +1767,639 @@ func TestSpeechPreviewDraftVoiceIsolationAndNoCache(t *testing.T) {
 	tooLong := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"model":"qwen3-tts-0.6b","voice":"Ryan","revision":%q,"text":%q}`, cfg.BaseURL, cfg.Revision, strings.Repeat("字", 201))
 	if bad := request(t, s, http.MethodPost, "/api/speech/preview", strings.NewReader(tooLong)); bad.Code != 400 {
 		t.Fatalf("accepted >200 rune preview text: %d %s", bad.Code, bad.Body.String())
+	}
+}
+
+func waitSpeechPool(t *testing.T, pool *speechServicePool, used, high, low int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		pool.mu.Lock()
+		u, h, l := pool.inUse, len(pool.high), len(pool.low)
+		pool.mu.Unlock()
+		if u == used && h == high && l == low {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool used/high/low = %d/%d/%d, want %d/%d/%d", u, h, l, used, high, low)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestSpeechServicePoolSharedPromotionAndCancellation(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-live"))
+	}))
+	defer upstream.Close()
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "model", "voice", nil)
+	pool := s.speechPoolFor(cfg)
+	if s.speechPoolFor(speechConfig{Provider: "openai", BaseURL: "http://127.0.0.1:8000/v1"}).limit != 2 || s.speechPoolFor(speechConfig{Provider: "kokoro", BaseURL: "http://127.0.0.1:8000/v1"}).limit != 1 {
+		t.Fatal("incorrect service pool limits")
+	}
+	for i := 0; i < 2; i++ {
+		if !pool.acquire(t.Context(), speechPriorityLow) {
+			t.Fatal("acquire")
+		}
+	}
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "source", []string{"shared"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPool(t, pool, 2, 0, 1)
+	live := speechRequestAsync(s, t.Context(), speechCacheInput(t, cfg, d.ID, "shared"))
+	waitSpeechPool(t, pool, 2, 1, 0)
+	pool.release()
+	if w := <-live; w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, d.ID, "completed")
+	waitSpeechPool(t, pool, 1, 0, 0)
+	pool.release()
+	for i := 0; i < 30; i++ {
+		p := &speechServicePool{limit: 1}
+		p.acquire(t.Context(), speechPriorityLow)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if p.acquire(ctx, speechPriorityHigh) {
+				p.release()
+			}
+		}()
+		waitSpeechPool(t, p, 1, 1, 0)
+		cancel()
+		p.release()
+		<-done
+		waitSpeechPool(t, p, 0, 0, 0)
+	}
+}
+
+func TestSpeechCancelJoinsOnlyUnsharedFlight(t *testing.T) {
+	for _, mode := range []string{"last", "shared", "request_canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			s := testServer(t)
+			d := speechCacheDoc(t, s)
+			cfg := speechCacheConfig(t, s, "http://127.0.0.1:8000/v1", "model", "voice", nil)
+			entered := make(chan context.Context, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			old := speechClient.Transport
+			speechClient.Transport = apiRoundTripper(func(r *http.Request) (*http.Response, error) {
+				entered <- r.Context()
+				<-release
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"audio/mpeg"}}, Body: io.NopCloser(strings.NewReader("ID3-shared"))}, nil
+			})
+			defer func() { unblock(); s.Close(); speechClient.Transport = old }()
+			if w := speechCacheStartPrefetch(t, s, d, cfg, "source", []string{"shared"}); w.Code != 200 {
+				t.Fatal(w.Body.String())
+			}
+			var upstream context.Context
+			select {
+			case upstream = <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("not started")
+			}
+			s.speechCache.mu.Lock()
+			flight := s.speechCache.flights[d.ID+":"+speechCacheKey(cfg, "shared")]
+			s.speechCache.mu.Unlock()
+			var live <-chan *httptest.ResponseRecorder
+			if mode == "shared" {
+				live = speechRequestAsync(s, t.Context(), speechCacheInput(t, cfg, d.ID, "shared"))
+				waitSpeechFlightWaiters(t, s, d.ID, 2)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				r := httptest.NewRequestWithContext(ctx, http.MethodDelete, "http://127.0.0.1:17840/api/documents/"+d.ID+"/speech/prefetch", nil)
+				r.Header.Set("Authorization", "Bearer test-secret")
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, r)
+				done <- w
+			}()
+			if mode != "shared" {
+				select {
+				case <-upstream.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("upstream not canceled")
+				}
+				select {
+				case <-done:
+					t.Fatal("cancel returned before blocked synthesis exited")
+				case <-time.After(50 * time.Millisecond):
+				}
+				if mode == "request_canceled" {
+					cancel()
+				} else {
+					unblock()
+				}
+			}
+			select {
+			case w := <-done:
+				if mode != "request_canceled" && (w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"canceled"`)) {
+					t.Fatalf("cancel: %d %s", w.Code, w.Body.String())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("cancel stuck")
+			}
+			if mode == "last" {
+				select {
+				case <-flight.done:
+				default:
+					t.Fatal("flight still registered")
+				}
+			}
+			if mode == "shared" {
+				if upstream.Err() != nil {
+					t.Fatal("shared playback canceled")
+				}
+				unblock()
+				if w := <-live; w.Code != 200 || w.Body.String() != "ID3-shared" {
+					t.Fatalf("live response: %d %s", w.Code, w.Body.String())
+				}
+			}
+			unblock()
+			waitSpeechPrefetch(t, s, d.ID, "canceled")
+			summary, err := s.speechCacheLibrarySummary(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, doc := range summary.Documents {
+				if doc.ReadyForActiveConfig || len(doc.Entries) > 0 {
+					t.Fatal("canceled job published a manifest")
+				}
+			}
+		})
+	}
+}
+
+func TestSpeechBatchValidatesBeforeDeletingAndRejectsUnsafeManifest(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	original, err := os.ReadFile(s.Store.File(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-audio"))
+	}))
+	defer upstream.Close()
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "model", "voice", nil)
+	for _, scope := range []string{"source", "translation"} {
+		if w := speechCacheStartPrefetch(t, s, d, cfg, scope, []string{scope}); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		waitSpeechPrefetch(t, s, d.ID, "completed")
+	}
+	dir, err := s.speechCacheDirectory(d.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, speechManifestFile)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("manifest permissions")
+	}
+	const endpoint = "/api/speech/cache/delete"
+	for _, bad := range []string{`"configKey":""`, `"scope":null`, `"configKey":null,"scope":null`, `"configKey":"","scope":""`, `"configKey":"../bad","scope":"source"`, `"scope":"source"`, `"configKey":false`} {
+		body := fmt.Sprintf(`{"targets":[{"documentId":%q},{"documentId":%q,%s}]}`, d.ID, d.ID, bad)
+		if w := request(t, s, http.MethodPost, endpoint, strings.NewReader(body)); w.Code != 400 {
+			t.Fatalf("%s accepted: %d", bad, w.Code)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before, after) || !s.hasSpeechCache(d.ID, speechCacheKey(cfg, "source")) {
+			t.Fatalf("first target changed on invalid batch: %s", bad)
+		}
+	}
+	outside := filepath.Join(filepath.Dir(dir), "guard.mp3")
+	if err := os.WriteFile(outside, []byte("guard"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest, ok := readSpeechManifestFromDir(dir)
+	if !ok {
+		t.Fatal("missing manifest")
+	}
+	key := speechConfigKey(cfg)
+	entryID := speechManifestEntryID(key, "source")
+	entry := manifest.Entries[entryID]
+	entry.Keys = append(entry.Keys, "../guard", speechCacheKey(cfg, "translation"))
+	manifest.Entries[entryID] = entry
+	if err := writeSpeechManifestToDir(dir, manifest, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"targets":[{"documentId":%q,"configKey":%q,"scope":"source"}]}`, d.ID, key)
+	if w := request(t, s, http.MethodPost, endpoint, strings.NewReader(body)); w.Code != 200 || !strings.Contains(w.Body.String(), `"reasonCode":"invalid_manifest"`) {
+		t.Fatalf("unsafe key: %s", w.Body.String())
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "guard" || !s.hasSpeechCache(d.ID, speechCacheKey(cfg, "translation")) || !s.hasSpeechCache(d.ID, speechCacheKey(cfg, "source")) {
+		t.Fatal("unsafe entry removed files")
+	}
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, speechCacheKey(cfg, "source")+".mp3")
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, target); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(t, s, http.MethodPost, endpoint, strings.NewReader(body)); w.Code != 200 || !strings.Contains(w.Body.String(), `"reasonCode":"io_error"`) {
+		t.Fatal("symlink accepted")
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "guard" {
+		t.Fatal("followed symlink")
+	}
+	body = fmt.Sprintf(`{"targets":[{"documentId":%q}]}`, d.ID)
+	w := request(t, s, http.MethodPost, endpoint, strings.NewReader(body))
+	var result speechCacheBatchDeleteResult
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Failed == nil || len(result.Failed) != 0 || result.DeletedCount != 1 || result.RemovedBytes <= 0 {
+		t.Fatal(w.Body.String())
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatal("cache remains")
+	}
+	doc, err := s.Store.Document(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(s.Store.File(doc)); err != nil || !bytes.Equal(b, original) {
+		t.Fatal("source document changed")
+	}
+}
+
+func TestSpeechBatchSkipsActiveFlightAndFailedJobIsNotReady(t *testing.T) {
+	s := testServer(t)
+	live := speechCacheDocNamed(t, s, "active")
+	failed := speechCacheDocNamed(t, s, "failed")
+	entered, release := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data struct{ Input string }
+		_ = json.NewDecoder(r.Body).Decode(&data)
+		switch data.Input {
+		case "busy":
+			close(entered)
+			<-release
+		case "fail":
+			w.WriteHeader(500)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-audio"))
+	}))
+	defer upstream.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "model", "voice", nil)
+	if w := speechCacheCall(t, s, cfg, failed.ID, "existing"); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if w := speechCacheStartPrefetch(t, s, failed, cfg, "source", []string{"existing", "fail"}); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	waitSpeechPrefetch(t, s, failed.ID, "failed")
+	summary, err := s.speechCacheLibrarySummary(t.Context())
+	if err != nil || len(summary.Documents) != 1 || summary.Documents[0].ReadyForActiveConfig || len(summary.Documents[0].Entries) != 0 {
+		t.Fatalf("failed job: %+v %v", summary, err)
+	}
+	done := speechRequestAsync(s, t.Context(), speechCacheInput(t, cfg, live.ID, "busy"))
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("not started")
+	}
+	body := fmt.Sprintf(`{"targets":[{"documentId":%q},{"documentId":%q}]}`, live.ID, failed.ID)
+	w := request(t, s, http.MethodPost, "/api/speech/cache/delete", strings.NewReader(body))
+	var result speechCacheBatchDeleteResult
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Failed) != 1 || result.Failed[0].ReasonCode != "downloading" || result.Failed[0].DocumentID != live.ID || result.DeletedCount != 1 || s.hasSpeechCache(failed.ID, speechCacheKey(cfg, "existing")) {
+		t.Fatal(w.Body.String())
+	}
+	unblock()
+	if w := <-done; w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestSpeechCancelAtManifestCommit(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	cfg := speechCacheConfig(t, s, "http://127.0.0.1:8000/v1", "model", "voice", nil)
+	if err := s.writeSpeechCache(t.Context(), d.ID, speechCacheKey(cfg, "cached"), 0, []byte("ID3-test"), "audio/mpeg"); err != nil {
+		t.Fatal(err)
+	}
+	docIO := s.speechDocIO(d.ID)
+	docIO.manifest.Lock()
+	release := sync.OnceFunc(docIO.manifest.Unlock)
+	defer release()
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "source", []string{"cached"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.speechCache.mu.Lock()
+		job := s.speechCache.jobs[d.ID]
+		complete := job.completed == job.total
+		s.speechCache.mu.Unlock()
+		if complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("did not reach commit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.cancelSpeechPrefetchJob(ctx, d.ID, "user", "")
+	release()
+	waitSpeechPrefetch(t, s, d.ID, "canceled")
+	summary, err := s.speechCacheLibrarySummary(t.Context())
+	if err != nil || len(summary.Documents) != 1 || summary.Documents[0].ReadyForActiveConfig || len(summary.Documents[0].Entries) != 0 {
+		t.Fatalf("canceled during commit: %+v %v", summary, err)
+	}
+}
+
+func TestSpeechExplicitProvidersAreIndependent(t *testing.T) {
+	s := testServer(t)
+	docA := speechCacheDocNamed(t, s, "qwen")
+	docB := speechCacheDocNamed(t, s, "fish")
+	type service struct {
+		entered chan struct{}
+		release chan struct{}
+		calls   atomic.Int32
+	}
+	makeService := func(provider, path, token string) (*httptest.Server, *service) {
+		svc := &service{entered: make(chan struct{}), release: make(chan struct{})}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if r.URL.Path != path || r.Header.Get("Authorization") != "Bearer "+token || (provider == "fish" && body["reference_id"] != "ref") || (provider == "openai" && body["voice"] != "Vivian") {
+				t.Errorf("wrong request for %s", provider)
+			}
+			if svc.calls.Add(1) == 1 {
+				close(svc.entered)
+			}
+			select {
+			case <-svc.release:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write([]byte("ID3-" + provider))
+		}))
+		return server, svc
+	}
+	fishServer, fish := makeService("fish", "/v1/tts", "fish-key")
+	defer fishServer.Close()
+	qwenServer, qwen := makeService("openai", "/v1/audio/speech", "qwen-key")
+	defer qwenServer.Close()
+	releaseFish := sync.OnceFunc(func() { close(fish.release) })
+	releaseQwen := sync.OnceFunc(func() { close(qwen.release) })
+	defer releaseFish()
+	defer releaseQwen()
+	fishKey, qwenKey := "fish-key", "qwen-key"
+	f := saveSpeech(t, s, speechConfig{Provider: "fish", BaseURL: fishServer.URL, Model: "s3", Voice: "ref"}, &fishKey)
+	q := saveSpeech(t, s, speechConfig{Provider: "openai", BaseURL: qwenServer.URL + "/v1", Model: "qwen", Voice: "Vivian", Revision: f.Revision}, &qwenKey)
+	call := func(d Document, provider, revision, text string, check bool) *httptest.ResponseRecorder {
+		body := map[string]any{"provider": provider, "revision": revision, "texts": []string{text}}
+		endpoint := "prefetch"
+		if check {
+			endpoint = "cache/check"
+		} else {
+			body["scope"] = "source"
+		}
+		raw, _ := json.Marshal(body)
+		return request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/"+endpoint, bytes.NewReader(raw))
+	}
+	for _, check := range []bool{true, false} {
+		if w := call(docA, "fish", f.Revision, "same", check); w.Code != 409 {
+			t.Fatal("stale revision accepted")
+		}
+		if w := call(docA, "kokoro", q.Revision, "same", check); w.Code != 400 {
+			t.Fatal("missing profile silently fell back")
+		}
+	}
+	for _, tc := range []struct {
+		d        Document
+		provider string
+		svc      *service
+	}{{docA, "openai", qwen}, {docB, "fish", fish}} {
+		if w := call(tc.d, tc.provider, q.Revision, "same", false); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		select {
+		case <-tc.svc.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing service", tc.provider)
+		}
+	}
+	// A third document omits provider and must keep using the original Qwen profile.
+	implicit := speechCacheDocNamed(t, s, "implicit")
+	if w := speechCacheStartPrefetch(t, s, implicit, q, "source", []string{"one", "two", "three"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPool(t, s.speechPoolFor(q), 2, 0, 1)
+	saved, err := s.loadSpeechConfig()
+	if err != nil || saved.speechConfig != q {
+		t.Fatal("document selection changed global settings")
+	}
+	sum, err := s.speechCacheLibrarySummary(t.Context())
+	if err != nil || len(sum.Documents) != 3 || !sum.Documents[0].Running || !sum.Documents[1].Running || !sum.Documents[2].Running {
+		t.Fatal("running documents absent")
+	}
+	// Selecting the saved Fish profile must not cancel either explicit request.
+	f.Revision = q.Revision
+	f = saveSpeech(t, s, f, nil)
+	for _, doc := range []Document{docA, docB} {
+		if status := s.speechPrefetchStatusFor(doc.ID); status.State != "running" {
+			t.Fatal(status)
+		}
+	}
+	// Removing only the Fish key stops Fish. Local checks still work.
+	empty := ""
+	f = saveSpeech(t, s, f, &empty)
+	stopped := waitSpeechPrefetch(t, s, docB.ID, "failed")
+	if stopped.Provider != "fish" || stopped.Completed != 0 || stopped.Error == "" || fish.calls.Load() != 1 {
+		t.Fatal(stopped)
+	}
+	if w := call(docB, "fish", f.Revision, "same", true); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	if w := call(docB, "fish", f.Revision, "same", false); w.Code != 400 {
+		t.Fatal("missing Fish key accepted")
+	}
+	if state := s.speechPrefetchStatusFor(docA.ID); state.State != "running" {
+		t.Fatal(state)
+	}
+	f = saveSpeech(t, s, f, &fishKey)
+	releaseFish()
+	if w := call(docB, "fish", f.Revision, "same", false); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	b := waitSpeechPrefetch(t, s, docB.ID, "completed")
+	if b.Provider != "fish" || b.Synthesized != 1 || b.Completed != 1 || b.Cached != 0 || fish.calls.Load() != 2 {
+		t.Fatal(b)
+	}
+	releaseQwen()
+	implicitStatus := waitSpeechPrefetch(t, s, implicit.ID, "completed")
+	if implicitStatus.Provider != "openai" || implicitStatus.Synthesized != 3 || implicitStatus.Completed != 3 {
+		t.Fatal(implicitStatus)
+	}
+	a := waitSpeechPrefetch(t, s, docA.ID, "completed")
+	if a.Provider != "openai" || a.Completed != 1 || a.Synthesized != 1 || a.Cached != 0 || qwen.calls.Load() != 4 {
+		t.Fatal(a)
+	}
+	for _, tc := range []struct {
+		provider string
+		cached   int
+	}{{"openai", 1}, {"fish", 0}} {
+		w := call(docA, tc.provider, f.Revision, "same", true)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), fmt.Sprintf(`"cached":%d`, tc.cached)) {
+			t.Fatal(w.Body.String())
+		}
+	}
+	sum, err = s.speechCacheLibrarySummary(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range sum.Documents {
+		if !doc.ReadyAnyConfig || doc.ReadyForActiveConfig != (doc.DocumentID == docB.ID) || doc.DocumentID == docA.ID && (doc.ReadyProvider != "openai" || doc.ReadyModel != "qwen" || doc.ReadyVoice != "Vivian") {
+			t.Fatalf("ready: %+v", doc)
+		}
+	}
+
+	if got := speechCacheCall(t, s, f, docA.ID, "same"); got.Code != 200 || got.Body.String() != "ID3-openai" || got.Header().Get("X-NeoRead-Speech-Cache") != "hit" || fish.calls.Load() != 2 || qwen.calls.Load() != 4 {
+		t.Fatal("cross-provider cache hit failed")
+	}
+}
+
+func TestSpeechPreferredSourcePlaybackAndSummary(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body struct{ Voice string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-" + body.Voice))
+	}))
+	defer upstream.Close()
+	var cfg speechConfig
+	selectVoice := func(voice string) speechConfig {
+		cfg = saveSpeech(t, s, speechConfig{Provider: "openai", BaseURL: upstream.URL + "/v1", Model: "model-" + voice, Voice: voice, Revision: cfg.Revision}, nil)
+		return cfg
+	}
+	prefetch := func(scope string, complete bool, texts ...string) {
+		raw, _ := json.Marshal(map[string]any{"texts": texts, "revision": cfg.Revision, "completeDocument": complete, "scope": scope})
+		if w := request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/prefetch", bytes.NewReader(raw)); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		waitSpeechPrefetch(t, s, d.ID, "completed")
+	}
+	a := selectVoice("A")
+	prefetch("source", true, "shared", "a-only", "shared")
+	prefetch("translation", true, "shared")
+	b := selectVoice("B")
+	prefetch("both", true, "shared")
+	selectVoice("C")
+	prefetch("source", false, "shared", "partial")
+	dir, err := s.speechCacheDirectory(d.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() speechCacheManifest {
+		m, ok := readSpeechManifestFromDir(dir)
+		if !ok {
+			t.Fatal("missing manifest")
+		}
+		return m
+	}
+	m := read()
+	if m.PreferredConfigKey != speechConfigKey(b) {
+		t.Fatal("partial download changed preference")
+	}
+	aKey, bKey := speechConfigKey(a), speechConfigKey(b)
+	aSource := m.Entries[speechManifestEntryID(aKey, "source")]
+	if aSource.SentenceCount != 2 || len(aSource.Keys) != 2 || aSource.TextDigest != speechKeysDigest(aSource.Keys) {
+		t.Fatal("missing deduplication")
+	}
+	checkSummary := func(voice, scopes, completed string, active bool) {
+		t.Helper()
+		sum, err := s.speechCacheLibrarySummary(t.Context())
+		if err != nil || len(sum.Documents) != 1 {
+			t.Fatal(err)
+		}
+		doc := sum.Documents[0]
+		if !doc.ReadyAnyConfig || doc.ReadyForActiveConfig != active || doc.ReadyProvider != "openai" || doc.ReadyModel != "model-"+voice || doc.ReadyVoice != voice || strings.Join(doc.ReadyScopes, ",") != scopes || doc.ReadyCompletedAt != completed {
+			t.Fatalf("inconsistent display: %+v", doc)
+		}
+	}
+	play := func(text, voice string, hit bool) {
+		t.Helper()
+		before := calls.Load()
+		w := speechCacheCall(t, s, cfg, d.ID, text)
+		if w.Code != 200 || w.Body.String() != "ID3-"+voice || (w.Header().Get("X-NeoRead-Speech-Cache") == "hit") != hit || (calls.Load() == before) != hit {
+			t.Fatalf("play %q expected %s hit %t: %d %s", text, voice, hit, w.Code, w.Body.String())
+		}
+	}
+	aTime := m.Entries[speechManifestEntryID(aKey, "translation")].CompletedAt
+	bTime := m.Entries[speechManifestEntryID(bKey, "both")].CompletedAt
+	checkSummary("B", "both", bTime, false)
+	play("shared", "C", true) // active cached clip takes precedence even on an incomplete document
+	selectVoice("A")
+	checkSummary("A", "source,translation", aTime, true)
+	play("shared", "A", true)
+	selectVoice("D")
+	play("shared", "B", true)
+	play("a-only", "A", true)
+	play("partial", "D", false)
+	// Force an older preferred source to distinguish preference from newest.
+	m = read()
+	m.PreferredConfigKey = aKey
+	if err := writeSpeechManifestToDir(dir, m, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	checkSummary("A", "source,translation", aTime, false)
+	play("shared", "A", true)
+	// Same-length damage passes the cheap scan but must fail the playback hash.
+	path := filepath.Join(dir, speechCacheKey(a, "shared")+".mp3")
+	if err := os.WriteFile(path, []byte("ID3-X"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	play("shared", "B", true)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	checkSummary("B", "both", bTime, false)
+	for _, scope := range []string{"source", "translation"} {
+		body := fmt.Sprintf(`{"targets":[{"documentId":%q,"configKey":%q,"scope":%q}]}`, d.ID, aKey, scope)
+		if w := request(t, s, http.MethodPost, "/api/speech/cache/delete", strings.NewReader(body)); w.Code != 200 || !strings.Contains(w.Body.String(), `"failed":[]`) {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if read().PreferredConfigKey != bKey {
+		t.Fatal("deleted preference did not fall back")
+	}
+	play("shared", "B", true)
+	saved, err := s.loadSpeechConfig()
+	if err != nil || saved.speechConfig != cfg {
+		t.Fatal("fallback changed global profile")
+	}
+	before := calls.Load()
+	body := fmt.Sprintf(`{"documentId":%q,"revision":%q,"text":"shared","bypassCache":true}`, d.ID, cfg.Revision)
+	if w := request(t, s, http.MethodPost, "/api/speech", strings.NewReader(body)); w.Code != 200 || w.Body.String() != "ID3-D" || calls.Load() != before+1 || w.Header().Get("X-NeoRead-Speech-Cache") != "miss" {
+		t.Fatal("bypass used a foreign source")
+	}
+	play("shared", "D", true)
+	if w := speechCacheCall(t, s, cfg, "", "shared"); w.Code != 200 || w.Body.String() != "ID3-D" || calls.Load() != before+2 {
+		t.Fatal("preview used document cache")
 	}
 }

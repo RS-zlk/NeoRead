@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,8 +30,9 @@ const (
 )
 
 type speechPoolWaiter struct {
-	ch      chan struct{}
-	granted bool
+	ch       chan struct{}
+	granted  bool
+	priority speechPriority
 }
 
 type speechServicePool struct {
@@ -41,16 +44,37 @@ type speechServicePool struct {
 }
 
 func (p *speechServicePool) acquire(ctx context.Context, priority speechPriority) bool {
+	return p.acquireWaiter(ctx, &speechPoolWaiter{priority: priority})
+}
+
+// The same ticket is used even if playback joins before the flight goroutine starts.
+func (p *speechServicePool) promote(waiter *speechPoolWaiter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if waiter.priority == speechPriorityHigh || waiter.granted {
+		return
+	}
+	waiter.priority = speechPriorityHigh
+	if waiter.ch != nil {
+		p.low = removeSpeechWaiter(p.low, waiter)
+		p.high = append(p.high, waiter)
+	}
+}
+
+func (p *speechServicePool) acquireWaiter(ctx context.Context, waiter *speechPoolWaiter) bool {
+	p.mu.Lock()
 	if ctx != nil && ctx.Err() != nil {
+		p.mu.Unlock()
 		return false
 	}
-	p.mu.Lock()
+	priority := waiter.priority
 	if p.inUse < p.limit && len(p.high) == 0 && (priority == speechPriorityHigh || len(p.low) == 0) {
 		p.inUse++
+		waiter.granted = true
 		p.mu.Unlock()
 		return true
 	}
-	waiter := &speechPoolWaiter{ch: make(chan struct{})}
+	waiter.ch = make(chan struct{})
 	if priority == speechPriorityHigh {
 		p.high = append(p.high, waiter)
 	} else {
@@ -64,6 +88,10 @@ func (p *speechServicePool) acquire(ctx context.Context, priority speechPriority
 	}
 	select {
 	case <-waiter.ch:
+		if ctx.Err() != nil {
+			p.release()
+			return false
+		}
 		return true
 	case <-ctx.Done():
 		p.mu.Lock()
@@ -73,11 +101,12 @@ func (p *speechServicePool) acquire(ctx context.Context, priority speechPriority
 			p.mu.Unlock()
 			return false
 		}
-		if priority == speechPriorityHigh {
+		if waiter.priority == speechPriorityHigh {
 			p.high = removeSpeechWaiter(p.high, waiter)
 		} else {
 			p.low = removeSpeechWaiter(p.low, waiter)
 		}
+		waiter.ch = nil // A late promotion must not requeue this canceled ticket.
 		p.mu.Unlock()
 		return false
 	}
@@ -119,9 +148,10 @@ func removeSpeechWaiter(list []*speechPoolWaiter, target *speechPoolWaiter) []*s
 }
 
 type speechCacheManifest struct {
-	Version      int                                 `json:"version"`
-	LastPlayedAt string                              `json:"lastPlayedAt,omitempty"`
-	Entries      map[string]speechCacheManifestEntry `json:"entries"`
+	PreferredConfigKey string                              `json:"preferredConfigKey,omitempty"`
+	Version            int                                 `json:"version"`
+	LastPlayedAt       string                              `json:"lastPlayedAt,omitempty"`
+	Entries            map[string]speechCacheManifestEntry `json:"entries"`
 }
 
 type speechCacheManifestEntry struct {
@@ -160,6 +190,10 @@ type speechCacheDocumentSummary struct {
 	Library              string                    `json:"library"`
 	Type                 string                    `json:"type"`
 	Trashed              bool                      `json:"trashed,omitempty"`
+	ReadyAnyConfig       bool                      `json:"readyAnyConfig"`
+	ReadyProvider        string                    `json:"readyProvider,omitempty"`
+	ReadyModel           string                    `json:"readyModel,omitempty"`
+	ReadyVoice           string                    `json:"readyVoice,omitempty"`
 	ReadyForActiveConfig bool                      `json:"readyForActiveConfig"`
 	ReadyScopes          []string                  `json:"readyScopes,omitempty"`
 	ReadyCompletedAt     string                    `json:"readyCompletedAt,omitempty"`
@@ -236,6 +270,7 @@ type speechCacheDiskStats struct {
 }
 
 type speechFlight struct {
+	ticket   speechPoolWaiter
 	docID    string
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -245,12 +280,17 @@ type speechFlight struct {
 	writeErr error
 }
 
+type speechDocumentLocks struct {
+	sync.RWMutex
+	manifest sync.Mutex // serialize manifest read/modify/write under a shared document lock
+}
+
 type speechCacheState struct {
 	mu          sync.Mutex
 	flights     map[string]*speechFlight
 	active      map[string]map[*speechFlight]struct{}
 	cacheGen    map[string]uint64
-	docLocks    map[string]*sync.RWMutex
+	docLocks    map[string]*speechDocumentLocks
 	jobs        map[string]*speechPrefetchJob
 	clearing    map[string]chan struct{}
 	pools       map[string]*speechServicePool
@@ -286,6 +326,18 @@ func (s *Server) synthesizeWithPriority(ctx context.Context, conn speechConnecti
 	return conn.synthesize(ctx, text)
 }
 
+func validSpeechDigest(key string) bool {
+	if len(key) != sha256.Size*2 {
+		return false
+	}
+	for _, c := range key {
+		if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
 func speechConfigKey(cfg speechConfig) string {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	payload, _ := json.Marshal([]string{"v1", cfg.Provider, base, cfg.Model, cfg.Voice})
@@ -303,15 +355,15 @@ func speechKeysDigest(keys []string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Server) speechDocIO(docID string) *sync.RWMutex {
+func (s *Server) speechDocIO(docID string) *speechDocumentLocks {
 	s.speechCache.mu.Lock()
 	defer s.speechCache.mu.Unlock()
 	if s.speechCache.docLocks == nil {
-		s.speechCache.docLocks = make(map[string]*sync.RWMutex)
+		s.speechCache.docLocks = make(map[string]*speechDocumentLocks)
 	}
 	lock := s.speechCache.docLocks[docID]
 	if lock == nil {
-		lock = &sync.RWMutex{}
+		lock = &speechDocumentLocks{}
 		s.speechCache.docLocks[docID] = lock
 	}
 	return lock
@@ -534,7 +586,7 @@ func (s *Server) inspectSpeechCacheEntry(ctx context.Context, docID, key string)
 	return speechCacheMiss, 0
 }
 
-func writePrivateAtomicFile(dir, finalPath string, data []byte) error {
+func writePrivateAtomicFile(dir, finalPath string, data []byte, commit func(string, string) error) error {
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
@@ -552,7 +604,7 @@ func writePrivateAtomicFile(dir, finalPath string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, finalPath)
+	return commit(tmpPath, finalPath)
 }
 
 func (s *Server) hasSpeechCache(docID, key string) bool {
@@ -608,12 +660,12 @@ func (s *Server) writeSpeechCache(ctx context.Context, docID, key string, expect
 		return err
 	}
 	finalPath := filepath.Join(dir, key+ext)
-	if err := writePrivateAtomicFile(dir, finalPath, audio); err != nil {
+	if err := writePrivateAtomicFile(dir, finalPath, audio, os.Rename); err != nil {
 		return err
 	}
 	sum := sha256.Sum256(audio)
 	meta := []byte(fmt.Sprintf("v1 %d %s\n", len(audio), hex.EncodeToString(sum[:])))
-	if err := writePrivateAtomicFile(dir, finalPath+".meta", meta); err != nil {
+	if err := writePrivateAtomicFile(dir, finalPath+".meta", meta, os.Rename); err != nil {
 		_ = os.Remove(finalPath)
 		return err
 	}
@@ -725,7 +777,11 @@ func readSpeechManifestFromDir(dir string) (speechCacheManifest, bool) {
 	return manifest, true
 }
 
-func writeSpeechManifestToDir(dir string, manifest speechCacheManifest) error {
+func writeSpeechManifestToDir(dir string, manifest speechCacheManifest, commit func(string, string) error) error {
+	path := filepath.Join(dir, speechManifestFile)
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unsafe speech manifest")
+	}
 	manifest.Version = 1
 	if manifest.Entries == nil {
 		manifest.Entries = make(map[string]speechCacheManifestEntry)
@@ -734,21 +790,23 @@ func writeSpeechManifestToDir(dir string, manifest speechCacheManifest) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateAtomicFile(dir, filepath.Join(dir, speechManifestFile), raw)
+	if len(raw) > 8<<20 {
+		return errors.New("speech manifest too large")
+	}
+	return writePrivateAtomicFile(dir, path, raw, commit)
 }
 
-func (s *Server) recordSpeechManifestEntry(docID string, cfg speechConfig, scope string, complete bool, keys []string, expectedGen uint64) error {
+func (s *Server) recordSpeechManifestEntry(ctx context.Context, job *speechPrefetchJob, cfg speechConfig) error {
+	docID := job.documentID
 	docIO := s.speechDocIO(docID)
-	docIO.Lock()
-	defer docIO.Unlock()
-
-	s.speechCache.mu.Lock()
-	blocked := s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != expectedGen
-	s.speechCache.mu.Unlock()
-	if blocked {
-		return errSpeechCacheClearing
+	docIO.RLock()
+	defer docIO.RUnlock()
+	docIO.manifest.Lock()
+	defer docIO.manifest.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	dir, err := s.speechCacheDirectory(docID, true)
+	dir, err := s.speechCacheDirectory(docID, false)
 	if err != nil {
 		return err
 	}
@@ -760,61 +818,70 @@ func (s *Server) recordSpeechManifestEntry(docID string, cfg speechConfig, scope
 		}
 	}
 	cfgKey := speechConfigKey(cfg)
-	copiedKeys := append([]string(nil), keys...)
-	manifest.Entries[speechManifestEntryID(cfgKey, scope)] = speechCacheManifestEntry{
+	keys := job.keys
+	manifest.Entries[speechManifestEntryID(cfgKey, job.scope)] = speechCacheManifestEntry{
 		ConfigKey:     cfgKey,
 		Provider:      cfg.Provider,
 		BaseURL:       strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
 		Model:         cfg.Model,
 		Voice:         cfg.Voice,
-		Scope:         scope,
-		Complete:      complete,
-		TextDigest:    speechKeysDigest(copiedKeys),
-		Keys:          copiedKeys,
-		SentenceCount: len(copiedKeys),
-		CompletedAt:   time.Now().UTC().Format(time.RFC3339),
+		Scope:         job.scope,
+		Complete:      job.completeDocument,
+		TextDigest:    speechKeysDigest(keys),
+		Keys:          keys,
+		SentenceCount: len(keys),
+		CompletedAt:   time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	return writeSpeechManifestToDir(dir, manifest)
+	if job.completeDocument {
+		manifest.PreferredConfigKey = cfgKey
+	}
+	// Only the atomic rename and terminal transition need to exclude cancellation.
+	return writeSpeechManifestToDir(dir, manifest, func(tmp, path string) error {
+		s.speechCache.mu.Lock()
+		defer s.speechCache.mu.Unlock()
+		if s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != job.startGen {
+			return errSpeechCacheClearing
+		}
+		if ctx.Err() != nil || job.cancelKind != "" || s.speechCache.jobs[docID] != job {
+			return context.Canceled
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			return err
+		}
+		job.state = "completed"
+		return nil
+	})
 }
 
-func (s *Server) touchSpeechLastPlayed(docID string) {
-	if !safeSpeechDocumentID(docID) {
-		return
-	}
+func (s *Server) touchSpeechLastPlayed(docID string, gen uint64) {
+	docIO := s.speechDocIO(docID)
+	docIO.RLock()
+	defer docIO.RUnlock()
+	docIO.manifest.Lock()
+	defer docIO.manifest.Unlock()
 	nowTime := time.Now().UTC()
 	s.speechCache.mu.Lock()
-	if s.speechCache.lastTouched == nil {
-		s.speechCache.lastTouched = make(map[string]time.Time)
-	}
-	if prev, ok := s.speechCache.lastTouched[docID]; ok && nowTime.Sub(prev) < time.Minute {
-		s.speechCache.mu.Unlock()
-		return
-	}
-	s.speechCache.lastTouched[docID] = nowTime
+	blocked := s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen || nowTime.Sub(s.speechCache.lastTouched[docID]) < time.Minute
 	s.speechCache.mu.Unlock()
-
-	docIO := s.speechDocIO(docID)
-	docIO.Lock()
-	defer docIO.Unlock()
-	s.speechCache.mu.Lock()
-	clearing := s.speechCache.clearing[docID] != nil
-	s.speechCache.mu.Unlock()
-	if clearing {
+	if blocked {
 		return
 	}
 	dir, err := s.speechCacheDirectory(docID, false)
 	if err != nil {
 		return
 	}
-	manifest, ok := readSpeechManifestFromDir(dir)
-	if !ok {
-		manifest = speechCacheManifest{
-			Version: 1,
-			Entries: make(map[string]speechCacheManifestEntry),
-		}
-	}
+	manifest, _ := readSpeechManifestFromDir(dir)
 	manifest.LastPlayedAt = nowTime.Format(time.RFC3339)
-	_ = writeSpeechManifestToDir(dir, manifest)
+	if err := writeSpeechManifestToDir(dir, manifest, os.Rename); err != nil {
+		s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed", "documentId", docID, "phase", "last_played")
+		return
+	}
+	s.speechCache.mu.Lock()
+	if s.speechCache.lastTouched == nil {
+		s.speechCache.lastTouched = make(map[string]time.Time)
+	}
+	s.speechCache.lastTouched[docID] = nowTime
+	s.speechCache.mu.Unlock()
 }
 
 func parseSpeechTimestamp(raw string) (time.Time, bool) {
@@ -835,6 +902,7 @@ func knownDocumentLastOpenedAt(createdAt, lastOpenedAt, progress string) string 
 	if !ok {
 		return ""
 	}
+	progress = strings.TrimSpace(progress)
 	hasProgress := progress != "" && progress != "null"
 	if hasProgress {
 		return lastOpenedAt
@@ -861,6 +929,71 @@ func latestSpeechActivity(a, b string) string {
 	default:
 		return ""
 	}
+}
+
+// The display and playback order is current, preferred, then newest.
+// An empty current key is used when the caller already checked the active cache.
+func speechSourceBefore(keyA, timeA, keyB, timeB, active, preferred string) bool {
+	if keyA != keyB {
+		if keyA == active || keyB == active {
+			return keyA == active
+		}
+		if keyA == preferred || keyB == preferred {
+			return keyA == preferred
+		}
+	}
+	a, _ := parseSpeechTimestamp(timeA)
+	b, _ := parseSpeechTimestamp(timeB)
+	if !a.Equal(b) {
+		return a.After(b)
+	}
+	return keyA < keyB
+}
+
+func (entry speechCacheManifestEntry) config() speechConfig {
+	return speechConfig{Provider: entry.Provider, BaseURL: entry.BaseURL, Model: entry.Model, Voice: entry.Voice}
+}
+
+func (m speechCacheManifest) completedSources() []speechCacheManifestEntry {
+	var sources []speechCacheManifestEntry
+	for id, entry := range m.Entries {
+		if !entry.Complete || len(entry.Keys) == 0 || !validSpeechPrefetchScope(entry.Scope) || id != speechManifestEntryID(entry.ConfigKey, entry.Scope) || speechConfigKey(entry.config()) != entry.ConfigKey {
+			continue
+		}
+		sources = append(sources, entry)
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		a, b := sources[i], sources[j]
+		return speechSourceBefore(a.ConfigKey, a.CompletedAt, b.ConfigKey, b.CompletedAt, "", m.PreferredConfigKey)
+	})
+	return sources
+}
+
+// Only the exact requested sentence may be reused. Never make a network
+// request based on a cached endpoint, even if the local audio is corrupt.
+func (s *Server) readOtherSpeechSource(docID string, active speechConfig, text string) ([]byte, string, bool) {
+	dir, err := s.speechCacheDirectory(docID, false)
+	if err != nil {
+		return nil, "", false
+	}
+	manifest, ok := readSpeechManifestFromDir(dir)
+	if !ok {
+		return nil, "", false
+	}
+	current := speechConfigKey(active)
+	for _, entry := range manifest.completedSources() {
+		if entry.ConfigKey == current {
+			continue
+		}
+		key := speechCacheKey(entry.config(), text)
+		if !slices.Contains(entry.Keys, key) {
+			continue
+		}
+		if data, kind, ok := s.readSpeechCache(docID, key); ok {
+			return data, kind, true
+		}
+	}
+	return nil, "", false
 }
 
 func (s *Server) speechCacheLibrarySummary(ctx context.Context) (speechCacheLibrarySummary, error) {
@@ -909,7 +1042,8 @@ func (s *Server) speechCacheLibrarySummary(ctx context.Context) (speechCacheLibr
 
 	candidateIDs := make(map[string]struct{})
 	cacheRoot := filepath.Join(s.Store.Root, "cache")
-	if entries, err := os.ReadDir(cacheRoot); err == nil {
+	if info, err := os.Lstat(cacheRoot); err == nil && info.IsDir() {
+		entries, _ := os.ReadDir(cacheRoot)
 		for _, entry := range entries {
 			if entry.IsDir() && safeSpeechDocumentID(entry.Name()) {
 				candidateIDs[entry.Name()] = struct{}{}
@@ -951,29 +1085,22 @@ func (s *Server) speechCacheLibrarySummary(ctx context.Context) (speechCacheLibr
 		entrySummaries := make([]speechCacheEntrySummary, 0, len(manifest.Entries))
 		readyScopes := make([]string, 0)
 		readyCompletedAt := ""
-		readyForActive := false
+		var ready speechCacheEntrySummary
 		if hasManifest {
-			for _, entry := range manifest.Entries {
-				if !validSpeechPrefetchScope(entry.Scope) || entry.ConfigKey == "" {
+			for entryID, entry := range manifest.Entries {
+				if !validSpeechPrefetchScope(entry.Scope) || entry.ConfigKey != speechConfigKey(entry.config()) || entryID != speechManifestEntryID(entry.ConfigKey, entry.Scope) {
 					continue
 				}
 				present := 0
 				var bytes int64
 				for _, key := range entry.Keys {
-					if size, found := validKeys[key]; found {
+					if size, found := validKeys[key]; found && validSpeechDigest(key) {
 						present++
 						bytes += size
 					}
 				}
 				verified := len(entry.Keys) > 0 && present == len(entry.Keys)
 				matchesActive := activeValid && entry.ConfigKey == activeKey
-				if matchesActive && entry.Complete && verified {
-					readyForActive = true
-					readyScopes = append(readyScopes, entry.Scope)
-					if entry.CompletedAt > readyCompletedAt {
-						readyCompletedAt = entry.CompletedAt
-					}
-				}
 				entrySummaries = append(entrySummaries, speechCacheEntrySummary{
 					ConfigKey:           entry.ConfigKey,
 					Provider:            entry.Provider,
@@ -991,14 +1118,24 @@ func (s *Server) speechCacheLibrarySummary(ctx context.Context) (speechCacheLibr
 				})
 			}
 			sort.Slice(entrySummaries, func(i, j int) bool {
-				if entrySummaries[i].MatchesActiveConfig != entrySummaries[j].MatchesActiveConfig {
-					return entrySummaries[i].MatchesActiveConfig
-				}
-				if entrySummaries[i].CompletedAt != entrySummaries[j].CompletedAt {
-					return entrySummaries[i].CompletedAt > entrySummaries[j].CompletedAt
+				a, b := entrySummaries[i], entrySummaries[j]
+				if a.ConfigKey != b.ConfigKey || a.CompletedAt != b.CompletedAt {
+					return speechSourceBefore(a.ConfigKey, a.CompletedAt, b.ConfigKey, b.CompletedAt, activeKey, manifest.PreferredConfigKey)
 				}
 				return entrySummaries[i].Scope < entrySummaries[j].Scope
 			})
+			for _, entry := range entrySummaries {
+				if !entry.Complete || !entry.Verified {
+					continue
+				}
+				if ready.ConfigKey == "" {
+					ready = entry
+				}
+				if entry.ConfigKey == ready.ConfigKey {
+					readyScopes = append(readyScopes, entry.Scope)
+					readyCompletedAt = latestSpeechActivity(readyCompletedAt, entry.CompletedAt)
+				}
+			}
 			sort.Strings(readyScopes)
 		}
 		knownOpened := knownDocumentLastOpenedAt(meta.createdAt, meta.lastOpenedAt, meta.progress)
@@ -1009,7 +1146,11 @@ func (s *Server) speechCacheLibrarySummary(ctx context.Context) (speechCacheLibr
 			Library:              meta.library,
 			Type:                 meta.docType,
 			Trashed:              meta.deletedAt != "",
-			ReadyForActiveConfig: readyForActive,
+			ReadyForActiveConfig: ready.MatchesActiveConfig,
+			ReadyAnyConfig:       ready.ConfigKey != "",
+			ReadyProvider:        ready.Provider,
+			ReadyVoice:           ready.Voice,
+			ReadyModel:           ready.Model,
 			ReadyScopes:          readyScopes,
 			ReadyCompletedAt:     readyCompletedAt,
 			Unverified:           stats.validFiles > 0 && len(entrySummaries) == 0,
@@ -1056,49 +1197,59 @@ func (s *Server) deleteSpeechCacheTargets(ctx context.Context, targets []speechC
 			continue
 		}
 		removedFiles, removedBytes, failure := s.deleteOneSpeechCacheTarget(target)
+		result.RemovedFiles += removedFiles
+		result.RemovedBytes += removedBytes
 		if failure != nil {
 			result.Failed = append(result.Failed, *failure)
 			continue
 		}
 		result.DeletedCount++
-		result.RemovedFiles += removedFiles
-		result.RemovedBytes += removedBytes
 	}
 	return result
 }
 
 func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int, int64, *speechCacheDeleteFailure) {
 	docID := target.DocumentID
+	failure := func(reason, message string) *speechCacheDeleteFailure {
+		return &speechCacheDeleteFailure{DocumentID: docID, ConfigKey: target.ConfigKey, Scope: target.Scope, ReasonCode: reason, Message: message}
+	}
+	busy := func() *speechCacheDeleteFailure {
+		s.speechCache.mu.Lock()
+		defer s.speechCache.mu.Unlock()
+		if s.speechCache.clearing[docID] != nil {
+			return failure("clearing", "语音缓存正在清理，已跳过")
+		}
+		job := s.speechCache.jobs[docID]
+		if (job != nil && job.state == "running") || len(s.speechCache.active[docID]) > 0 {
+			return failure("downloading", "正在预下载或合成中，已跳过")
+		}
+		return nil
+	}
+	if skip := busy(); skip != nil {
+		return 0, 0, skip
+	}
 	docIO := s.speechDocIO(docID)
 	docIO.Lock()
 	defer docIO.Unlock()
-
-	s.speechCache.mu.Lock()
-	if s.speechCache.clearing[docID] != nil {
-		s.speechCache.mu.Unlock()
-		return 0, 0, &speechCacheDeleteFailure{
-			DocumentID: docID,
-			ConfigKey:  target.ConfigKey,
-			Scope:      target.Scope,
-			ReasonCode: "clearing",
-			Message:    "语音缓存正在清理，已跳过",
-		}
+	if skip := busy(); skip != nil {
+		return 0, 0, skip
 	}
-	job := s.speechCache.jobs[docID]
-	if (job != nil && job.state == "running") || len(s.speechCache.active[docID]) > 0 {
-		s.speechCache.mu.Unlock()
-		return 0, 0, &speechCacheDeleteFailure{
-			DocumentID: docID,
-			ConfigKey:  target.ConfigKey,
-			Scope:      target.Scope,
-			ReasonCode: "downloading",
-			Message:    "正在预下载或合成中，已跳过",
+	invalidate := func() {
+		s.speechCache.mu.Lock()
+		defer s.speechCache.mu.Unlock()
+		if s.speechCache.cacheGen == nil {
+			s.speechCache.cacheGen = make(map[string]uint64)
 		}
+		s.speechCache.cacheGen[docID]++
+		delete(s.speechCache.jobs, docID)
+		delete(s.speechCache.lastTouched, docID)
 	}
-	s.speechCache.mu.Unlock()
-
 	dir, err := s.speechCacheDirectory(docID, false)
 	if errors.Is(err, os.ErrNotExist) {
+		if target.ConfigKey != "" {
+			return 0, 0, failure("not_found", "未找到对应的缓存记录")
+		}
+		invalidate()
 		return 0, 0, nil
 	}
 	if err != nil {
@@ -1120,16 +1271,7 @@ func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int
 				Message:    "无法删除语音缓存",
 			}
 		}
-		s.speechCache.mu.Lock()
-		if s.speechCache.cacheGen == nil {
-			s.speechCache.cacheGen = make(map[string]uint64)
-		}
-		s.speechCache.cacheGen[docID]++
-		if s.speechCache.jobs[docID] == job {
-			delete(s.speechCache.jobs, docID)
-		}
-		delete(s.speechCache.lastTouched, docID)
-		s.speechCache.mu.Unlock()
+		invalidate()
 		return stats.validFiles + stats.residualFiles, stats.diskBytes, nil
 	}
 
@@ -1146,7 +1288,24 @@ func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int
 			Message:    "未找到对应的缓存记录",
 		}
 	}
+	// Validate every key before removing anything. A corrupt sibling must
+	// not hide a shared reference, including on case-insensitive filesystems.
+	for id, item := range manifest.Entries {
+		if id != speechManifestEntryID(item.ConfigKey, item.Scope) || speechConfigKey(item.config()) != item.ConfigKey || !validSpeechPrefetchScope(item.Scope) {
+			return 0, 0, failure("invalid_manifest", "缓存清单无效")
+		}
+		for _, key := range item.Keys {
+			if !validSpeechDigest(key) {
+				return 0, 0, failure("invalid_manifest", "缓存清单无效")
+			}
+		}
+	}
 	delete(manifest.Entries, entryID)
+	if sources := manifest.completedSources(); len(sources) > 0 {
+		manifest.PreferredConfigKey = sources[0].ConfigKey
+	} else {
+		manifest.PreferredConfigKey = ""
+	}
 	keepKeys := make(map[string]bool)
 	for _, remaining := range manifest.Entries {
 		for _, key := range remaining.Keys {
@@ -1159,40 +1318,34 @@ func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int
 		if keepKeys[key] {
 			continue
 		}
-		for _, ext := range []string{".mp3", ".wav"} {
-			audioPath := filepath.Join(dir, key+ext)
-			if info, statErr := os.Lstat(audioPath); statErr == nil && info.Mode().IsRegular() {
-				if os.Remove(audioPath) == nil {
-					removedFiles++
-					removedBytes += info.Size()
-				}
+		for _, suffix := range []string{".mp3", ".mp3.meta", ".wav", ".wav.meta"} {
+			path := filepath.Join(dir, key+suffix)
+			info, err := os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			metaPath := audioPath + ".meta"
-			if info, statErr := os.Lstat(metaPath); statErr == nil && info.Mode().IsRegular() {
-				if os.Remove(metaPath) == nil {
-					removedBytes += info.Size()
-				}
+			if err != nil || !info.Mode().IsRegular() || os.Remove(path) != nil {
+				return removedFiles, removedBytes, failure("io_error", "无法删除语音缓存文件")
 			}
+			if !strings.HasSuffix(suffix, ".meta") {
+				removedFiles++
+			}
+			removedBytes += info.Size()
 		}
 	}
-	statsAfter, _, _ := s.scanSpeechCacheDirCtx(context.Background(), docID)
-	if len(manifest.Entries) == 0 && statsAfter.validFiles == 0 && statsAfter.residualFiles == 0 {
-		_ = os.RemoveAll(dir)
-	} else if writeErr := writeSpeechManifestToDir(dir, manifest); writeErr != nil {
-		return removedFiles, removedBytes, &speechCacheDeleteFailure{
-			DocumentID: docID,
-			ConfigKey:  target.ConfigKey,
-			Scope:      target.Scope,
-			ReasonCode: "io_error",
-			Message:    "已清理音频文件，但更新缓存清单失败",
+	invalidate()
+	// Never recursively remove unlisted content for a scoped request.
+	if len(manifest.Entries) == 0 {
+		if files, err := os.ReadDir(dir); err == nil && len(files) == 1 && files[0].Name() == speechManifestFile {
+			if os.Remove(filepath.Join(dir, speechManifestFile)) != nil || os.Remove(dir) != nil {
+				return removedFiles, removedBytes, failure("io_error", "无法删除语音缓存清单")
+			}
+			return removedFiles, removedBytes, nil
 		}
 	}
-	s.speechCache.mu.Lock()
-	if s.speechCache.cacheGen == nil {
-		s.speechCache.cacheGen = make(map[string]uint64)
+	if err := writeSpeechManifestToDir(dir, manifest, os.Rename); err != nil {
+		return removedFiles, removedBytes, failure("io_error", "已清理音频文件，但更新缓存清单失败")
 	}
-	s.speechCache.cacheGen[docID]++
-	s.speechCache.mu.Unlock()
 	return removedFiles, removedBytes, nil
 }
 
@@ -1235,6 +1388,7 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 		}
 	}()
 
+	pool := s.speechPoolFor(conn.speechConfig)
 	docIO := s.speechDocIO(docID)
 	docIO.RLock()
 	s.speechCache.mu.Lock()
@@ -1251,6 +1405,16 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 			docIO.RUnlock()
 			return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, nil
 		}
+		if priority == speechPriorityHigh {
+			if audio, mediaType, ok := s.readOtherSpeechSource(docID, conn.speechConfig, text); ok {
+				docIO.RUnlock()
+				return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, nil
+			}
+		}
+	}
+	if conn.missingKey() {
+		docIO.RUnlock()
+		return speechSynthResult{httpStatus: 400, reason: "missing_key", message: "请先填写朗读 API Key"}, false, nil
 	}
 	flightKey := docID + ":" + key
 	s.speechCache.mu.Lock()
@@ -1278,7 +1442,7 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 		// Use a cancel-only outer context so conn.synthesize owns the timeout
 		// and never confuses DeadlineExceeded with caller cancellation.
 		flightCtx, cancel := context.WithCancel(flightDocCtx)
-		flight = &speechFlight{docID: docID, ctx: flightCtx, cancel: cancel, done: make(chan struct{})}
+		flight = &speechFlight{ticket: speechPoolWaiter{priority: priority}, docID: docID, ctx: flightCtx, cancel: cancel, done: make(chan struct{})}
 		s.speechCache.flights[flightKey] = flight
 		if s.speechCache.active[docID] == nil {
 			s.speechCache.active[docID] = make(map[*speechFlight]struct{})
@@ -1290,10 +1454,17 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 	flight.waiters++
 	s.speechCache.mu.Unlock()
 	docIO.RUnlock()
+	if !start && priority == speechPriorityHigh {
+		pool.promote(&flight.ticket)
+	}
 	if start {
 		go func() {
 			defer finishFlightTask()
-			result := s.synthesizeWithPriority(flight.ctx, conn, text, priority)
+			result := speechSynthResult{reason: "canceled", canceled: true}
+			if pool.acquireWaiter(flight.ctx, &flight.ticket) {
+				result = conn.synthesize(flight.ctx, text)
+				pool.release()
+			}
 			var writeErr error
 			if !result.canceled && result.httpStatus == 0 {
 				if flight.ctx.Err() != nil {
@@ -1336,13 +1507,18 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 		if flight.waiters > 0 {
 			flight.waiters--
 		}
-		if flight.waiters == 0 {
+		last := flight.waiters == 0
+		if last {
 			if s.speechCache.flights[flightKey] == flight {
 				delete(s.speechCache.flights, flightKey)
 			}
 			flight.cancel()
 		}
 		s.speechCache.mu.Unlock()
+		// A prefetch cancellation joins only its own last flight, never a shared playback.
+		if last && priority == speechPriorityLow {
+			<-flight.done
+		}
 		if flightDocCtx.Err() != nil {
 			return speechSynthResult{reason: "canceled", canceled: true}, false, errSpeechDocumentUnavailable
 		}

@@ -9896,6 +9896,7 @@
             "properties": {
               "revision": { "type": "string", "minLength": 1 },
               "scope": { "$ref": "#/components/schemas/SpeechPrefetchScope" },
+              "provider": { "$ref": "#/components/schemas/SpeechConnection/properties/provider" },
               "completeDocument": { "type": "boolean" },
               "texts": {
                 "type": "array",
@@ -9944,6 +9945,7 @@
             "required": ["revision", "texts"],
             "properties": {
               "revision": { "type": "string", "minLength": 1 },
+              "provider": { "$ref": "#/components/schemas/SpeechConnection/properties/provider" },
               "texts": {
                 "type": "array",
                 "maxItems": 10000,
@@ -10034,6 +10036,7 @@
               "library",
               "type",
               "readyForActiveConfig",
+              "readyAnyConfig",
               "unverified",
               "running",
               "cacheFiles",
@@ -10048,6 +10051,10 @@
               "type": { "type": "string" },
               "trashed": { "type": "boolean" },
               "readyForActiveConfig": { "type": "boolean" },
+              "readyAnyConfig": { "type": "boolean" },
+              "readyProvider": { "type": "string" },
+              "readyModel": { "type": "string" },
+              "readyVoice": { "type": "string" },
               "readyScopes": {
                 "type": "array",
                 "items": { "$ref": "#/components/schemas/SpeechPrefetchScope" },

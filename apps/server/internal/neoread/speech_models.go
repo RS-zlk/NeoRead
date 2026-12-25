@@ -191,7 +191,7 @@ func catalogVoiceOptions(data []byte) []speechOption {
 			item.ID = item.VoiceID
 		}
 		item.ID, item.Name = strings.TrimSpace(item.ID), strings.TrimSpace(item.Name)
-		if item.ID == "" || seen[item.ID] || len(item.ID) > 512 || strings.ContainsAny(item.ID, "\r\n\x00") {
+		if item.ID == "" || seen[item.ID] || len(item.ID) > 256 || strings.ContainsAny(item.ID, "\r\n\x00") {
 			continue
 		}
 		if len(item.Name) > 512 || strings.ContainsAny(item.Name, "\r\n\x00") {

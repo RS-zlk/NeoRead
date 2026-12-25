@@ -8825,6 +8825,7 @@ export interface components {
         SpeechPrefetchInput: {
             revision: string;
             scope: components["schemas"]["SpeechPrefetchScope"];
+            provider?: components["schemas"]["SpeechConnection"]["provider"];
             completeDocument?: boolean;
             texts: string[];
         };
@@ -8850,6 +8851,7 @@ export interface components {
         };
         SpeechCacheCheckInput: {
             revision: string;
+            provider?: components["schemas"]["SpeechConnection"]["provider"];
             texts: string[];
         };
         SpeechCacheCheckResult: {
@@ -8900,6 +8902,10 @@ export interface components {
             type: string;
             trashed?: boolean;
             readyForActiveConfig: boolean;
+            readyAnyConfig: boolean;
+            readyProvider?: string;
+            readyModel?: string;
+            readyVoice?: string;
             readyScopes?: components["schemas"]["SpeechPrefetchScope"][];
             readyCompletedAt?: string;
             unverified: boolean;

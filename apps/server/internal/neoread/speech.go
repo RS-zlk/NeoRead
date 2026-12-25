@@ -60,6 +60,18 @@ func (conn speechConnection) profile(provider, base string) speechProfile {
 	return profile
 }
 
+func (conn speechConnection) profileByProvider(provider string) (speechProfile, bool) {
+	provider = strings.TrimSpace(provider)
+	if provider == "" || provider == conn.Provider {
+		return conn.speechProfile, conn.valid() && conn.Revision != ""
+	}
+	profile, ok := conn.Profiles[provider]
+	if !ok || profile.Provider != provider || !profile.valid() {
+		return speechProfile{}, false
+	}
+	return profile, true
+}
+
 func (profile *speechProfile) remember(previous speechProfile, name *string) {
 	labels := make(map[string]string)
 	voices := []string{profile.Voice, previous.Voice}
@@ -203,9 +215,13 @@ func (profile *speechProfile) setKey(w http.ResponseWriter, key *string, saved s
 	return true
 }
 
-func (profile speechProfile) ready(w http.ResponseWriter) bool {
+func (profile speechProfile) missingKey() bool {
 	base, _ := url.Parse(profile.BaseURL)
-	if profile.Key == "" && (profile.Provider == "fish" || profile.Provider == "elevenlabs" || base.Hostname() == "api.openai.com") {
+	return profile.Key == "" && (profile.Provider == "fish" || profile.Provider == "elevenlabs" || base.Hostname() == "api.openai.com")
+}
+
+func (profile speechProfile) ready(w http.ResponseWriter) bool {
+	if profile.missingKey() {
 		fail(w, 400, "请先填写朗读 API Key")
 		return false
 	}
@@ -274,10 +290,10 @@ func (s *Server) putSpeechConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "无法保存朗读设置")
 		return
 	}
-	s.configMu.Unlock()
 	if revisionChanged {
-		s.cancelSpeechPrefetchesOnConfigChange(conn.Revision)
+		s.cancelSpeechPrefetchesOnConfigChange(conn)
 	}
+	s.configMu.Unlock()
 	conn.respond(w)
 }
 
@@ -462,7 +478,7 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
 		return
 	}
-	if !conn.ready(w) {
+	if (docID == "" || bypassCache) && !conn.ready(w) {
 		return
 	}
 	ctx := r.Context()
@@ -490,7 +506,9 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 	}()
 	var res speechSynthResult
 	var writeErr error
+	var gen uint64
 	if docID != "" {
+		gen = s.speechCacheGeneration(docID)
 		res, cached, writeErr = s.synthesizeCachedSpeech(ctx, docID, conn, input.Text, bypassCache, speechPriorityHigh)
 		if writeErr != nil && !errors.Is(writeErr, errSpeechCacheClearing) && !errors.Is(writeErr, errSpeechDocumentUnavailable) {
 			s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed", "requestId", rid, "documentId", docID, "provider", conn.Provider)
@@ -536,11 +554,12 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 		} else {
 			w.Header().Set("X-NeoRead-Speech-Cache", "miss")
 		}
-		s.touchSpeechLastPlayed(docID)
 	}
 	reason = "success"
 	if _, err := w.Write(res.audio); err != nil {
 		reason = "delivery"
+	} else if docID != "" {
+		s.touchSpeechLastPlayed(docID, gen)
 	}
 }
 

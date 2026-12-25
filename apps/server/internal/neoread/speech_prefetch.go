@@ -2,6 +2,7 @@ package neoread
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -67,7 +68,8 @@ type speechPrefetchJob struct {
 	taskID           string
 	requestID        string
 	documentID       string
-	revision         string
+	configKey        string
+	credential       [sha256.Size]byte
 	scope            string
 	completeDocument bool
 	startGen         uint64
@@ -211,6 +213,43 @@ func (s *Server) getSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, out)
 }
 
+// An omitted provider follows the global selection only at request time.
+type speechProviderChoice string
+
+func (choice *speechProviderChoice) UnmarshalJSON(raw []byte) error {
+	var name string
+	if json.Unmarshal(raw, &name) != nil || name == "" || name != strings.TrimSpace(name) {
+		return errors.New("invalid speech provider")
+	}
+	*choice = speechProviderChoice(name)
+	return nil
+}
+
+func (s *Server) speechForDocument(w http.ResponseWriter, revision string, choice speechProviderChoice) (speechConnection, bool) {
+	saved, err := s.loadSpeechConfig()
+	if err != nil {
+		fail(w, 500, "无法读取朗读设置")
+		return speechConnection{}, false
+	}
+	if saved.Revision == "" || saved.Revision != revision {
+		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
+		return speechConnection{}, false
+	}
+	profile, ok := saved.profileByProvider(string(choice))
+	if !ok {
+		fail(w, 400, "所选朗读服务尚未配置")
+		return speechConnection{}, false
+	}
+	return speechConnection{speechProfile: profile}, true
+}
+
+// Re-selecting a profile gives it a new global revision. Only a change to
+// synthesis settings or its own credentials invalidates an already running job.
+func (j *speechPrefetchJob) matches(saved speechConnection) bool {
+	profile, ok := saved.profileByProvider(j.provider)
+	return ok && speechConfigKey(profile.speechConfig) == j.configKey && sha256.Sum256([]byte(profile.Key)) == j.credential
+}
+
 func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
 	docID := r.PathValue("id")
 	ctx, finish, status, msg, code := s.beginSpeechDocumentTask(r.Context(), docID)
@@ -220,8 +259,9 @@ func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
 	}
 	defer finish()
 	var input struct {
-		Revision string         `json:"revision"`
-		Texts    speechTextList `json:"texts"`
+		Revision string               `json:"revision"`
+		Provider speechProviderChoice `json:"provider"`
+		Texts    speechTextList       `json:"texts"`
 	}
 	if !decodeWithLimit(w, r, &input, maxSpeechPrefetchBody) {
 		return
@@ -235,13 +275,8 @@ func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "待检查的朗读文本无效或超出上限")
 		return
 	}
-	conn, err := s.loadSpeechConfig()
-	if err != nil {
-		fail(w, 500, "无法读取朗读设置")
-		return
-	}
-	if !conn.valid() || conn.Revision == "" || conn.Revision != input.Revision {
-		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
+	conn, ok := s.speechForDocument(w, input.Revision, input.Provider)
+	if !ok {
 		return
 	}
 	cached := 0
@@ -311,10 +346,11 @@ func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
 func (s *Server) startSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
 	docID := r.PathValue("id")
 	var input struct {
-		Revision         string          `json:"revision"`
-		Scope            string          `json:"scope"`
-		CompleteDocument json.RawMessage `json:"completeDocument,omitempty"`
-		Texts            speechTextList  `json:"texts"`
+		Revision         string               `json:"revision"`
+		Provider         speechProviderChoice `json:"provider"`
+		Scope            string               `json:"scope"`
+		CompleteDocument json.RawMessage      `json:"completeDocument,omitempty"`
+		Texts            speechTextList       `json:"texts"`
 	}
 	if !decodeWithLimit(w, r, &input, maxSpeechPrefetchBody) {
 		return
@@ -341,13 +377,8 @@ func (s *Server) startSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "没有可预下载的朗读文本，或单句过长")
 		return
 	}
-	conn, err := s.loadSpeechConfig()
-	if err != nil {
-		fail(w, 500, "无法读取朗读设置")
-		return
-	}
-	if !conn.valid() || conn.Revision == "" || conn.Revision != input.Revision {
-		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
+	conn, ok := s.speechForDocument(w, input.Revision, input.Provider)
+	if !ok {
 		return
 	}
 	if !conn.ready(w) {
@@ -367,7 +398,8 @@ func (s *Server) startSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
 		taskID:           id(),
 		requestID:        requestID(r.Context()),
 		documentID:       docID,
-		revision:         conn.Revision,
+		configKey:        speechConfigKey(conn.speechConfig),
+		credential:       sha256.Sum256([]byte(conn.Key)),
 		scope:            input.Scope,
 		completeDocument: completeDocument,
 		keys:             keys,
@@ -381,7 +413,22 @@ func (s *Server) startSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
 		done:             make(chan struct{}),
 	}
 
+	// Serialize publication with scoped deletion and a concurrent config save.
+	docIO := s.speechDocIO(docID)
+	docIO.RLock()
+	s.configMu.Lock()
+	current, err := s.loadSpeechConfigUnlocked()
+	if err != nil || current.Revision != input.Revision || !job.matches(current) {
+		s.configMu.Unlock()
+		docIO.RUnlock()
+		jobCancel()
+		doneTask()
+		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
+		return
+	}
 	s.speechCache.mu.Lock()
+	s.configMu.Unlock()
+	docIO.RUnlock()
 	if s.speechCache.jobs == nil {
 		s.speechCache.jobs = make(map[string]*speechPrefetchJob)
 	}
@@ -488,7 +535,7 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 				}
 				// Re-verify active speech config before sending an uncached sentence upstream.
 				latest, err := s.loadSpeechConfig()
-				if err != nil || latest.Revision != job.revision {
+				if err != nil || !job.matches(latest) {
 					recordFatal("config", "config_changed", "朗读设置已更改，预下载已停止", 0)
 					return
 				}
@@ -537,12 +584,12 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 	wg.Wait()
 
 	s.speechCache.mu.Lock()
-	shouldRecordManifest := job.cancelKind == "" && ctx.Err() == nil && job.completed >= job.total
+	shouldRecordManifest := job.cancelKind == "" && ctx.Err() == nil && job.completed == job.total
 	s.speechCache.mu.Unlock()
 
 	var manifestErr error
 	if shouldRecordManifest {
-		manifestErr = s.recordSpeechManifestEntry(job.documentID, conn.speechConfig, job.scope, job.completeDocument, job.keys, job.startGen)
+		manifestErr = s.recordSpeechManifestEntry(ctx, job, conn.speechConfig)
 	}
 
 	s.speechCache.mu.Lock()
@@ -568,7 +615,9 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 		outcome = "canceled"
 		reasonCode = job.cancelKind
 	default:
-		if ctx.Err() != nil {
+		if job.state == "completed" {
+			// Published under the same lock as the manifest rename.
+		} else if ctx.Err() != nil {
 			job.state = "canceled"
 			outcome = "canceled"
 			reasonCode = "document_closed"
@@ -583,7 +632,7 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 			if job.errMessage == "" {
 				job.errMessage = "无法写入本地语音缓存清单"
 			}
-		} else if job.completed < job.total {
+		} else {
 			job.state = "failed"
 			outcome = "failed"
 			reasonCode = "incomplete"
@@ -591,8 +640,6 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 			if job.errMessage == "" {
 				job.errMessage = "预下载未完整完成，请重试"
 			}
-		} else {
-			job.state = "completed"
 		}
 	}
 	cachedCount := job.cached
@@ -648,11 +695,11 @@ func (s *Server) cancelSpeechPrefetchJob(ctx context.Context, docID, kind, messa
 	}
 }
 
-func (s *Server) cancelSpeechPrefetchesOnConfigChange(newRevision string) {
+func (s *Server) cancelSpeechPrefetchesOnConfigChange(saved speechConnection) {
 	s.speechCache.mu.Lock()
 	var toCancel []context.CancelFunc
 	for _, job := range s.speechCache.jobs {
-		if job != nil && job.state == "running" && job.revision != newRevision {
+		if job != nil && job.state == "running" && job.cancelKind == "" && !job.matches(saved) {
 			job.cancelKind = "config"
 			job.errMessage = "朗读设置已更改，预下载已停止"
 			toCancel = append(toCancel, job.cancel)
@@ -729,44 +776,50 @@ func (s *Server) getSpeechCacheSummary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteSpeechCacheBatch(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Targets            []speechCacheDeleteTarget `json:"targets"`
-		PlayingDocumentIDs []string                  `json:"playingDocumentIds,omitempty"`
+		Targets []struct {
+			DocumentID string          `json:"documentId"`
+			ConfigKey  json.RawMessage `json:"configKey"`
+			Scope      json.RawMessage `json:"scope"`
+		} `json:"targets"`
+		PlayingDocumentIDs json.RawMessage `json:"playingDocumentIds"`
 	}
 	if !decodeWithLimit(w, r, &input, 1<<20) {
 		return
 	}
-	if len(input.Targets) == 0 || len(input.Targets) > 1000 || len(input.PlayingDocumentIDs) > 100 {
+	var ids []string
+	if len(input.Targets) < 1 || len(input.Targets) > 1000 || (input.PlayingDocumentIDs != nil && (json.Unmarshal(input.PlayingDocumentIDs, &ids) != nil || ids == nil || len(ids) > 100)) {
 		fail(w, 400, "无效的清理目标")
 		return
 	}
-	for _, target := range input.Targets {
+	targets := make([]speechCacheDeleteTarget, 0, len(input.Targets))
+	for _, raw := range input.Targets {
+		target := speechCacheDeleteTarget{DocumentID: raw.DocumentID}
 		if !safeSpeechDocumentID(target.DocumentID) {
 			fail(w, 400, "无效的文档编号")
 			return
 		}
-		if (target.ConfigKey == "") != (target.Scope == "") {
-			fail(w, 400, "按范围删除时必须同时提供配置键与范围")
-			return
+		// A present selector must never fall back to whole-document deletion.
+		if raw.ConfigKey != nil || raw.Scope != nil {
+			if json.Unmarshal(raw.ConfigKey, &target.ConfigKey) != nil || !validSpeechDigest(target.ConfigKey) || json.Unmarshal(raw.Scope, &target.Scope) != nil || !validSpeechPrefetchScope(target.Scope) {
+				fail(w, 400, "无效的配置键或预下载范围")
+				return
+			}
 		}
-		if target.Scope != "" && !validSpeechPrefetchScope(target.Scope) {
-			fail(w, 400, "无效的预下载范围")
-			return
-		}
+		targets = append(targets, target)
 	}
-	playing := make(map[string]bool, len(input.PlayingDocumentIDs))
-	for _, docID := range input.PlayingDocumentIDs {
+	playing := make(map[string]bool, len(ids))
+	for _, docID := range ids {
 		if !safeSpeechDocumentID(docID) {
 			fail(w, 400, "无效的文档编号")
 			return
 		}
 		playing[docID] = true
 	}
-	result := s.deleteSpeechCacheTargets(r.Context(), input.Targets, playing)
+	result := s.deleteSpeechCacheTargets(r.Context(), targets, playing)
 	if r.Context().Err() != nil {
 		return
 	}
 	s.diagnosticEvent(slog.LevelInfo, "speech.cache.batch_deleted",
-		"requestId", requestID(r.Context()),
 		"deletedCount", result.DeletedCount,
 		"removedFiles", result.RemovedFiles,
 		"removedBytes", result.RemovedBytes,
@@ -841,6 +894,7 @@ func (s *Server) clearSpeechCacheForDocument(ctx context.Context, docID string) 
 			s.speechCache.cacheGen = make(map[string]uint64)
 		}
 		s.speechCache.cacheGen[docID]++
+		delete(s.speechCache.lastTouched, docID)
 		if s.speechCache.jobs[docID] == job {
 			delete(s.speechCache.jobs, docID)
 		}
