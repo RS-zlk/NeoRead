@@ -40,6 +40,7 @@ export function ParagraphButton({
       variant="ghost"
       className="speech-paragraph"
       style={style}
+      data-speech-block={id}
       aria-label={label}
       title={
         side === "source" ? t("从这段原文连续朗读") : t("从这段译文连续朗读")

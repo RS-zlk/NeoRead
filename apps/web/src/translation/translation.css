@@ -132,9 +132,31 @@
 ) {
   position: relative;
 }
+.translation-document[data-speech] :is(
+  .reflow-source,
+  .reflow-original,
+  .translation-complete
+):has(> .speech-paragraph)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -23px;
+  width: 23px;
+  user-select: none;
+}
 .translation-document .speech-paragraph {
   top: max(0px, calc(0.5lh - 10px));
   left: -22px;
+  z-index: 1;
+}
+:where(
+  .translation-document[data-speech]
+    :is(.reflow-source, .reflow-original, .translation-complete):hover
+)
+  > .speech-paragraph {
+  opacity: 0.65;
+  pointer-events: auto;
 }
 /*
  * Containment stops edge margins from collapsing into the section margin.
