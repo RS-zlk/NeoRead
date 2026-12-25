@@ -1622,3 +1622,118 @@ it.each(["playing", "paused"] as const)(
     player.stop();
   },
 );
+
+it("bypasses disk cache on retry after audio decode error and treats speech_cache_clearing 409 as non-config error", async () => {
+  const reader = {
+    getPageCount: () => 1,
+    getSpeechPage: vi.fn(async () => [{ blockId: "a", text: "缓存测试。" }]),
+    getLocation: () => ({ type: "pdf" as const, page: 1 }),
+    goTo: async () => {},
+  } as unknown as ReaderAdapter;
+  const player = new SpeechPlayer(
+    {
+      reader,
+      highlight: false,
+      start: { page: 1, side: "source" },
+      documentId: "doc-corrupt",
+    },
+    "v1",
+    1,
+    status,
+  );
+  await player.play();
+  expect(speech()).toHaveBeenLastCalledWith(
+    { text: "缓存测试。", revision: "v1", documentId: "doc-corrupt" },
+    expect.any(AbortSignal),
+  );
+  // Simulate decode error on the cached blob -> retry must send bypassCache: true.
+  clips[0].onerror?.();
+  expect(status.mock.lastCall?.[0]?.status).toBe("error");
+  await player.play();
+  expect(speech()).toHaveBeenLastCalledWith(
+    {
+      text: "缓存测试。",
+      revision: "v1",
+      documentId: "doc-corrupt",
+      bypassCache: true,
+    },
+    expect.any(AbortSignal),
+  );
+  // Once refreshed successfully, a cache-clearing 409 must not set conflict: true.
+  speech().mockRejectedValueOnce(
+    new RequestError("语音缓存正在清理，请重试", "speech_cache_clearing", undefined, 409),
+  );
+  clips[1].onerror?.();
+  await player.play();
+  expect(status.mock.lastCall?.[0]).toEqual(
+    expect.objectContaining({
+      status: "error",
+      conflict: false,
+      error: "语音缓存正在清理，请重试",
+    }),
+  );
+  player.stop();
+});
+
+it("bypasses disk cache when audio.play() rejects with NotSupportedError before onerror, but not on NotAllowedError", async () => {
+  const reader = {
+    getPageCount: () => 1,
+    getSpeechPage: vi.fn(async () => [{ blockId: "a", text: "拒绝测试。" }]),
+    getLocation: () => ({ type: "pdf" as const, page: 1 }),
+    goTo: async () => {},
+  } as unknown as ReaderAdapter;
+  const playError = vi
+    .fn<() => Promise<void>>()
+    .mockRejectedValueOnce(new DOMException("autoplay blocked", "NotAllowedError"))
+    .mockRejectedValueOnce(new DOMException("decode unsupported", "NotSupportedError"))
+    .mockResolvedValue(undefined);
+  vi.stubGlobal(
+    "Audio",
+    class {
+      src = "";
+      playbackRate = 1;
+      paused = false;
+      ended = false;
+      onerror: (() => void) | null = null;
+      onended: (() => void) | null = null;
+      error = null;
+      play = playError;
+      pause() {
+        this.paused = true;
+      }
+    },
+  );
+  const player = new SpeechPlayer(
+    {
+      reader,
+      highlight: false,
+      start: { page: 1, side: "source" },
+      documentId: "doc-reject",
+    },
+    "v1",
+    1,
+    status,
+  );
+  // First play fails with NotAllowedError -> retry must NOT bypass cache.
+  await player.play();
+  expect(status.mock.lastCall?.[0]?.status).toBe("error");
+  await player.play();
+  expect(speech()).toHaveBeenLastCalledWith(
+    { text: "拒绝测试。", revision: "v1", documentId: "doc-reject" },
+    expect.any(AbortSignal),
+  );
+  // Second play rejected with NotSupportedError before onerror -> retry MUST send bypassCache: true.
+  expect(status.mock.lastCall?.[0]?.status).toBe("error");
+  await player.play();
+  expect(speech()).toHaveBeenLastCalledWith(
+    {
+      text: "拒绝测试。",
+      revision: "v1",
+      documentId: "doc-reject",
+      bypassCache: true,
+    },
+    expect.any(AbortSignal),
+  );
+  expect(status.mock.lastCall?.[0]?.status).toBe("playing");
+  player.stop();
+});

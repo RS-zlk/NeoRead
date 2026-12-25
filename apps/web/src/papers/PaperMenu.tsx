@@ -1,6 +1,7 @@
 import {
   ArrowRightLeft,
   BookOpen,
+  Download,
   ExternalLink,
   FileDown,
   FolderOpen,
@@ -86,6 +87,7 @@ const kits = {
 export interface PaperMenuActions {
   open: (doc: Document) => void;
   export: (doc: Document) => void;
+  prefetchSpeech?: (doc: Document) => void;
   move: (doc: Document) => void;
   trash: (docs: Document[]) => void;
   newCategory: (docs: Document[]) => void;
@@ -323,6 +325,12 @@ export function PaperMenuItems({
             <FileDown />
             {t("导出…")}
           </K.Item>
+          {one.type === "pdf" && actions.prefetchSpeech && (
+            <K.Item onClick={() => actions.prefetchSpeech!(one)}>
+              <Download />
+              {t("预下载语音…")}
+            </K.Item>
+          )}
           <K.Item onClick={() => actions.move(one)}>
             <ArrowRightLeft />
             {t("移到图书库")}

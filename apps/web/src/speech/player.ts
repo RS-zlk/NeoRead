@@ -1,6 +1,7 @@
 import { api, reportDiagnostic, RequestError } from "@neoread/api";
 import type { ReaderAdapter, SpeechAnchor } from "@neoread/core";
 import { t } from "../i18n";
+import { isSpeechConfigConflict } from "./config-store";
 import {
   pdfSpeech,
   speechParts,
@@ -22,6 +23,7 @@ type Source =
       reader: ReaderAdapter;
       highlight: boolean;
       start: SpeechStart;
+      documentId?: string;
     };
 
 export class SpeechPlayer {
@@ -73,6 +75,7 @@ export class SpeechPlayer {
   private iteratorError?: SpeechStart;
   private failedPart?: { index: number; start: SpeechStart; surfaced: boolean };
   private cache = new Map<string, Blob>();
+  private bypassCacheTexts = new Set<string>();
   private settingsChange?: { waitingToPlay: boolean };
   private unsubscribeTranslation?: () => void;
   private liveCheck = 0;
@@ -649,11 +652,21 @@ export class SpeechPlayer {
       const hit = this.cache.get(part.text);
       if (hit) return hit;
       this.pending.sent = true;
+      const documentId =
+        "reader" in this.source ? this.source.documentId : undefined;
+      const bypassCache =
+        !!documentId && this.bypassCacheTexts.has(part.text);
       const blob = await api.synthesizeSpeech(
-        { text: part.text, revision: this.revision },
+        {
+          text: part.text,
+          revision: this.revision,
+          ...(documentId ? { documentId } : {}),
+          ...(bypassCache ? { bypassCache: true } : {}),
+        },
         controller.signal,
       );
       if (controller.signal.aborted) return;
+      if (bypassCache) this.bypassCacheTexts.delete(part.text);
       this.cache.set(part.text, blob);
       if (this.cache.size > 6)
         this.cache.delete(this.cache.keys().next().value!);
@@ -726,7 +739,7 @@ export class SpeechPlayer {
       status: "error",
       index: this.index,
       part: this.clip,
-      conflict: cause instanceof RequestError && cause.status === 409,
+      conflict: isSpeechConfigConflict(cause),
       error:
         cause instanceof RequestError
           ? cause.message
@@ -940,7 +953,12 @@ export class SpeechPlayer {
       const audio = new Audio();
       this.audio = audio;
       this.started = false;
-      audio.onerror = () => this.fail(generation, audio.error);
+      audio.onerror = () => {
+        if ("reader" in this.source && this.source.documentId) {
+          this.bypassCacheTexts.add(part.text);
+        }
+        this.fail(generation, audio.error);
+      };
       audio.onended = () => {
         if (this.audio !== audio) return;
         if (this.paused) this.advanceOnResume = true;
@@ -1030,6 +1048,7 @@ export class SpeechPlayer {
     const attempt = ++this.playAttempt;
     const audio = this.audio;
     const clip = this.clip;
+    let startingPlayback = false;
     try {
       if (verifyTranslation) {
         const valid = await this.isTranslationClipValid(clip);
@@ -1046,7 +1065,9 @@ export class SpeechPlayer {
           return this.play(this.index, "retry");
         }
       }
+      startingPlayback = true;
       await audio.play();
+      startingPlayback = false;
       if (
         generation !== this.generation ||
         attempt !== this.playAttempt ||
@@ -1069,8 +1090,23 @@ export class SpeechPlayer {
         generation === this.generation &&
         attempt === this.playAttempt &&
         this.audio === audio
-      )
+      ) {
+        const errorName =
+          cause && typeof cause === "object" && "name" in cause
+            ? String((cause as { name?: unknown }).name)
+            : "";
+        if (
+          startingPlayback &&
+          "reader" in this.source &&
+          this.source.documentId &&
+          !(cause instanceof RequestError) &&
+          errorName !== "NotAllowedError" &&
+          errorName !== "AbortError"
+        ) {
+          this.bypassCacheTexts.add(clip.text);
+        }
         this.fail(generation, cause);
+      }
     }
   }
 
@@ -1085,6 +1121,7 @@ export class SpeechPlayer {
     this.cancelPending();
     this.release();
     this.cache.clear();
+    this.bypassCacheTexts.clear();
     this.clearFocus();
     this.currentBlock = undefined;
     this.pendingTransition = undefined;

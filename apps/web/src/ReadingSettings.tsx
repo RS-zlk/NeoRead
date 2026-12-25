@@ -18,6 +18,8 @@ import { GPUSettings } from "./GPUSettings";
 import { HighlightColorsEditor } from "./HighlightColorsEditor";
 import { OCRSettings } from "./OCRSettings";
 import { SelectionToolsSetting } from "./SelectionToolsSetting";
+import { normalizeSpeechPrefetchScope } from "./speech/prefetch";
+import { speechPrefetchScopeLabel } from "./speech/SpeechPrefetchPanel";
 import { useReaderStore } from "./store";
 
 const positionLabels: Record<AnnotationToolbarPosition, () => string> = {
@@ -173,6 +175,34 @@ export function ReadingSettings({ open }: { open: boolean }) {
             checked={theme.skipSpeechMath !== false}
             onCheckedChange={(checked) => setTheme({ skipSpeechMath: checked })}
           />
+        </div>
+        <div className="flex items-center justify-between gap-4 text-sm">
+          <span id="speech-prefetch-scope-label">{t("语音预下载默认范围")}</span>
+          <Select
+            value={normalizeSpeechPrefetchScope(theme.speechPrefetchScope)}
+            onValueChange={(value) =>
+              value &&
+              setTheme({
+                speechPrefetchScope: normalizeSpeechPrefetchScope(value),
+              })
+            }
+          >
+            <SelectTrigger
+              aria-labelledby="speech-prefetch-scope-label"
+              className="w-36"
+            >
+              <SelectValue>
+                {speechPrefetchScopeLabel(
+                  normalizeSpeechPrefetchScope(theme.speechPrefetchScope),
+                )}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent align="end" alignItemWithTrigger={false}>
+              <SelectItem value="translation">{t("译文（默认）")}</SelectItem>
+              <SelectItem value="source">{t("原文")}</SelectItem>
+              <SelectItem value="both">{t("原文 + 译文")}</SelectItem>
+            </SelectContent>
+          </Select>
         </div>
         <div className="flex items-center justify-between gap-4 text-sm">
           <span>{t("点击段落聚焦")}</span>

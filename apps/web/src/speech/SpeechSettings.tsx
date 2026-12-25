@@ -63,6 +63,7 @@ function SpeechSelect({
 export function SpeechSettings({
   config,
   playing,
+  allowPreview = true,
   saving,
   error,
   onSave,
@@ -70,6 +71,7 @@ export function SpeechSettings({
 }: {
   config: SpeechConfig;
   playing: boolean;
+  allowPreview?: boolean;
   saving: boolean;
   error: string;
   onSave: (draft: SpeechUpdate, preview: boolean) => void;
@@ -326,7 +328,7 @@ export function SpeechSettings({
         >
           {t("保存")}
         </Button>
-        {!playing && (
+        {!playing && allowPreview && (
           <Button size="sm" disabled={invalid} onClick={() => save(true)}>
             {t("保存并试听")}
           </Button>

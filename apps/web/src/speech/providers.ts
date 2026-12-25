@@ -79,6 +79,14 @@ export function requiresKey(provider: Provider, baseUrl: string) {
   );
 }
 
+export function needsSpeechSetup(saved: SpeechConfig) {
+  return (
+    !saved.revision ||
+    (systemSpeech(saved.provider) && saved.provider !== nativeProvider()) ||
+    (requiresKey(saved.provider, saved.baseUrl) && !saved.hasKey)
+  );
+}
+
 export function changesSpeechService(
   current: SpeechConfig,
   next: SpeechUpdate,

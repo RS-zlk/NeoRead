@@ -3,6 +3,7 @@ import {
   ArrowRightLeft,
   BookOpen,
   ChartColumn,
+  Download,
   FileDown,
   FolderOpen,
   RefreshCw,
@@ -32,6 +33,7 @@ export interface BookMenuActions {
   usage: (doc: Document) => void;
   move?: (doc: Document, library: LibraryMode) => void;
   export: (doc: Document) => void;
+  prefetchSpeech?: (doc: Document) => void;
   trash: (doc: Document) => void;
 }
 
@@ -81,6 +83,12 @@ export function BookMenuItems({
         <FileDown />
         {t("导出…")}
       </K.Item>
+      {doc.type === "pdf" && actions.prefetchSpeech && (
+        <K.Item onClick={() => actions.prefetchSpeech!(doc)}>
+          <Download />
+          {t("预下载语音…")}
+        </K.Item>
+      )}
       {actions.move && (doc.type === "pdf" || doc.library === "papers") && (
         <K.Item
           onClick={() =>

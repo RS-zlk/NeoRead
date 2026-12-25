@@ -2247,3 +2247,70 @@ it("confirms and syncs a remark-only save when the PUT response is lost but veri
     hostB.remove();
   }
 });
+
+it("passes documentId for continuous PDF playback, omits it for preview, and opens the prefetch popover", async () => {
+  vi.spyOn(api, "blocks").mockResolvedValue([
+    {
+      id: "b1",
+      page: 1,
+      label: "text",
+      text: "Original sentence.",
+      bounds: { x: 0, y: 0, width: 1, height: 0.1 },
+    },
+  ]);
+  vi.spyOn(api, "translations").mockResolvedValue([
+    {
+      blockId: "b1",
+      sourceHash: "h1",
+      status: "complete",
+      sentences: [{ source: "Original sentence.", target: "译文句子。" }],
+    },
+  ]);
+  vi.spyOn(api, "speechPrefetchStatus").mockResolvedValue({
+    documentId: "doc-cache",
+    state: "idle",
+    total: 0,
+    completed: 0,
+    cached: 0,
+    synthesized: 0,
+    failed: 0,
+    totalChars: 0,
+    cacheFiles: 0,
+    cacheBytes: 0,
+  });
+  vi.spyOn(api, "checkSpeechCache").mockResolvedValue({
+    total: 1,
+    cached: 0,
+    missing: 1,
+    missingChars: 5,
+    cacheFiles: 0,
+    cacheBytes: 0,
+  });
+  const reader = {
+    getSpeechPage: async (page: number) => [{ text: `第${page}页原文。` }],
+    getPageCount: () => 2,
+  } as unknown as ReaderAdapter;
+  await renderDock({ documentId: "doc-cache", reader, page: 1 });
+  await click("朗读");
+  await click("试听");
+  expect(api.synthesizeSpeech).toHaveBeenLastCalledWith(
+    { text: "你好，这是朗读试听。", revision: "saved" },
+    expect.any(AbortSignal),
+  );
+  await click("停止朗读");
+  await click("从第 1 页连续朗读原文");
+  expect(api.synthesizeSpeech).toHaveBeenLastCalledWith(
+    { text: "第1页原文。", revision: "saved", documentId: "doc-cache" },
+    expect.any(AbortSignal),
+  );
+  await click("停止朗读");
+
+  await click("预下载语音");
+  await act(async () => Promise.resolve());
+  expect(api.checkSpeechCache).toHaveBeenCalledWith(
+    "doc-cache",
+    { revision: "saved", texts: ["译文句子。"] },
+    expect.any(AbortSignal),
+  );
+  expect(document.body.textContent).toContain("译文（默认）");
+});

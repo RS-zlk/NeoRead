@@ -28,6 +28,7 @@ import { BookCoverImage } from "./book-cover";
 import { ExpandToggle } from "./ExpandToggle";
 import { BookMenuItems, type BookMenuActions } from "./BookMenu";
 import { ExportDocumentDialog } from "./ExportDocumentDialog";
+import { SpeechPrefetchDialog } from "./speech/SpeechPrefetchPanel";
 import { updateLibraryPreferences, useReaderStore } from "./store";
 
 const bookFields = (): [PaperMetadataField, string, string?][] => [
@@ -66,6 +67,7 @@ export function BookDetail({
   const [editingDescription, setEditingDescription] = useState(false);
   const [tagging, setTagging] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [prefetchingSpeech, setPrefetchingSpeech] = useState(false);
   const documents = useReaderStore((s) => s.documents);
   const pinKey = `doc:${doc.id}`;
   const pinned = useReaderStore(
@@ -91,6 +93,14 @@ export function BookDetail({
           key={doc.id}
           documents={[doc]}
           onClose={() => setExporting(false)}
+        />
+      )}
+      {prefetchingSpeech && (
+        <SpeechPrefetchDialog
+          key={doc.id}
+          document={doc}
+          pagesTotal={pages && pages > 0 ? pages : undefined}
+          onClose={() => setPrefetchingSpeech(false)}
         />
       )}
       {tagging && (
@@ -180,7 +190,11 @@ export function BookDetail({
               <BookMenuItems
                 kind="dropdown"
                 doc={doc}
-                actions={{ ...actions, export: () => setExporting(true) }}
+                actions={{
+                  ...actions,
+                  export: () => setExporting(true),
+                  prefetchSpeech: () => setPrefetchingSpeech(true),
+                }}
               />
             </DropdownMenuContent>
           </DropdownMenu>

@@ -2167,6 +2167,7 @@ export function Workspace({
       <ReadAloud
         ref={speech}
         active={active}
+        documentId={doc.id}
         toggleHost={speechToggleHost}
         host={speechHost}
         onEnabledChange={setSpeechEnabled}
@@ -2178,6 +2179,11 @@ export function Workspace({
         highlight={!reflow && readingMode !== "translation"}
         page={location?.type === "pdf" ? location.page : 1}
         skipMath={theme.skipSpeechMath !== false}
+        reflow={reflow}
+        prefetchScope={theme.speechPrefetchScope}
+        onPrefetchScopeChange={(speechPrefetchScope) =>
+          useReaderStore.getState().setTheme({ speechPrefetchScope })
+        }
         rate={theme.speechRate}
         onRateChange={(speechRate) =>
           useReaderStore.getState().setTheme({ speechRate })

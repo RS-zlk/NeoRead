@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
@@ -7,6 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  Download,
   Headphones,
   LoaderCircle,
   Pause,
@@ -20,9 +22,9 @@ import {
 } from "lucide-react";
 import {
   api,
-  reportDiagnostic,
-  RequestError,
   type SpeechConfig,
+  type SpeechPrefetchScope,
+  type SpeechPrefetchStatus,
   type SpeechUpdate,
 } from "@neoread/api";
 import type {
@@ -46,133 +48,32 @@ import {
 } from "@neoread/ui/components/select";
 import { t } from "../i18n";
 import { SpeechPlayer, type Playback } from "./player";
+import {
+  bumpSpeechConfigEpoch,
+  getLatestSpeechConfig,
+  getPendingSpeechSave,
+  getSpeechConfigEpoch,
+  isSpeechConfigUnconfirmed,
+  publishSyncedSpeechConfig,
+  setLatestSpeechConfig,
+  setSpeechConfigUnconfirmed,
+  startSharedSpeechSave,
+  subscribeSpeechConfig,
+  type ConfigListener,
+  type SaveResult,
+} from "./config-store";
 import type { SpeechStart } from "./text";
 import {
   changesSpeechService,
   localSpeech,
-  nativeProvider,
+  needsSpeechSetup as needsSetup,
   providers,
-  requiresKey,
-  systemSpeech,
 } from "./providers";
+import { SpeechPrefetchPanel } from "./SpeechPrefetchPanel";
 import { SpeechSettings } from "./SpeechSettings";
 
 type Target = string | SpeechAnchor;
 export type ReadAloudHandle = { read: (target: Target) => void };
-
-type SaveResult =
-  | { state: "saved" | "changed"; config: SpeechConfig }
-  | { state: "rejected"; message: string; config?: SpeechConfig }
-  | { state: "unknown"; message: string };
-type PendingSave = {
-  previous: SpeechConfig;
-  draft: SpeechUpdate;
-  result: Promise<SaveResult>;
-};
-type ConfigListener = {
-  onSaveStart: (pending: PendingSave, isOrigin: boolean) => void;
-  onSaveDone: (
-    pending: PendingSave,
-    result: SaveResult,
-    isOrigin: boolean,
-  ) => void;
-  onConfigSynced: (saved: SpeechConfig, isOrigin: boolean) => void;
-};
-let pendingSave: PendingSave | undefined;
-let configEpoch = 0;
-let latestConfig: SpeechConfig | undefined;
-let configUnconfirmed = false;
-const configListeners = new Set<ConfigListener>();
-
-function isRemarkOnlyDraft(previous: SpeechConfig, draft: SpeechUpdate) {
-  const voice = draft.voice.trim();
-  return (
-    voice.length > 0 &&
-    draft.voiceName !== undefined &&
-    !changesSpeechService(previous, draft) &&
-    voice === previous.voice &&
-    draft.key === undefined
-  );
-}
-
-function startSharedSave(
-  previous: SpeechConfig,
-  draft: SpeechUpdate,
-  origin: ConfigListener,
-) {
-  configEpoch++;
-  let entry!: PendingSave;
-  const result = saveAndVerify(previous, draft).then((outcome) => {
-    if (pendingSave === entry) pendingSave = undefined;
-    if (outcome.state === "saved" || outcome.state === "changed") {
-      configEpoch++;
-      latestConfig = outcome.config;
-      if (outcome.state === "saved") configUnconfirmed = false;
-    } else if (outcome.state === "rejected" && outcome.config) {
-      configEpoch++;
-      latestConfig = outcome.config;
-    } else if (outcome.state === "unknown") {
-      configEpoch++;
-      latestConfig = undefined;
-      configUnconfirmed = true;
-    }
-    for (const listener of configListeners) {
-      listener.onSaveDone(entry, outcome, listener === origin);
-    }
-    return outcome;
-  });
-  entry = { previous, draft, result };
-  pendingSave = entry;
-  for (const listener of configListeners) {
-    listener.onSaveStart(entry, listener === origin);
-  }
-  return entry;
-}
-
-function publishSyncedConfig(saved: SpeechConfig, origin: ConfigListener) {
-  if (pendingSave) return;
-  configEpoch++;
-  latestConfig = saved;
-  for (const listener of configListeners) {
-    listener.onConfigSynced(saved, listener === origin);
-  }
-}
-
-async function saveAndVerify(
-  previous: SpeechConfig,
-  draft: SpeechUpdate,
-): Promise<SaveResult> {
-  try {
-    const config = await api.saveSpeechConfig(draft);
-    if (config?.revision) return { state: "saved", config };
-  } catch (cause) {
-    if (cause instanceof RequestError && cause.status === 400)
-      return { state: "rejected", message: cause.message };
-  }
-  const config = await api.speechConfig().catch(() => undefined);
-  if (typeof config?.revision !== "string") {
-    reportDiagnostic({ level: "error", event: "speech.config_check_failed" });
-    return { state: "unknown", message: t("无法确认朗读设置，请重试。") };
-  }
-  if (config.revision !== draft.revision) {
-    reportDiagnostic({ level: "warn", event: "speech.config_changed" });
-    return { state: "changed", config };
-  }
-  if (isRemarkOnlyDraft(previous, draft)) {
-    const voice = draft.voice.trim();
-    const expected = draft.voiceName!.trim();
-    const item = config.recent?.find((option) => option.id === voice);
-    if (item && (item.name ?? "") === expected) {
-      return { state: "saved", config };
-    }
-  }
-  reportDiagnostic({ level: "info", event: "speech.config_unchanged" });
-  return {
-    state: "rejected",
-    message: t("未确认保存成功，请检查朗读设置。"),
-    config,
-  };
-}
 
 const speechRates = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
@@ -254,14 +155,6 @@ function sameParagraph(first: SpeechAnchor | undefined, second: SpeechAnchor) {
   );
 }
 
-function needsSetup(saved: SpeechConfig) {
-  return (
-    !saved.revision ||
-    (systemSpeech(saved.provider) && saved.provider !== nativeProvider()) ||
-    (requiresKey(saved.provider, saved.baseUrl) && !saved.hasKey)
-  );
-}
-
 const blockingOverlaySelector =
   '[role="dialog"]:not([data-neoread-floating-preview], [data-neoread-library-detail]), [role="alertdialog"], [role="menu"], [role="listbox"]';
 
@@ -323,11 +216,15 @@ function playbackSpace(event: KeyboardEvent) {
 export function ReadAloud({
   ref,
   active = true,
+  documentId,
   reader,
   pdf,
   page,
   highlight,
   skipMath = true,
+  reflow = false,
+  prefetchScope,
+  onPrefetchScopeChange,
   selection,
   toggleHost,
   host,
@@ -342,11 +239,15 @@ export function ReadAloud({
 }: {
   ref: Ref<ReadAloudHandle>;
   active?: boolean;
+  documentId?: string;
   reader?: ReaderAdapter;
   pdf: boolean;
   page: number;
   highlight: boolean;
   skipMath?: boolean;
+  reflow?: boolean;
+  prefetchScope?: SpeechPrefetchScope;
+  onPrefetchScopeChange?: (scope: SpeechPrefetchScope) => void;
   selection?: string;
   toggleHost?: HTMLElement | null;
   host?: HTMLElement | null;
@@ -361,9 +262,12 @@ export function ReadAloud({
 }) {
   const [enabled, setEnabled] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [prefetchOpen, setPrefetchOpen] = useState(false);
+  const [prefetchStatus, setPrefetchStatus] = useState<SpeechPrefetchStatus>();
+  const [syncedPrefetchSeq, setSyncedPrefetchSeq] = useState(0);
   const [rateOpen, setRateOpen] = useState(false);
   const [config, setConfig] = useState<SpeechConfig>();
-  const [saving, setSaving] = useState(() => !!pendingSave);
+  const [saving, setSaving] = useState(() => !!getPendingSpeechSave());
   const [saveError, setSaveError] = useState("");
   const [error, setError] = useState("");
   const [playback, setPlayback] = useState<Playback>();
@@ -398,6 +302,56 @@ export function ReadAloud({
   const listenerRef = useRef<ConfigListener | null>(null);
   const autoPlayGeneration = useRef(0);
   const request = useRef(0);
+  const prefetchStatusSeq = useRef(0);
+  const prefetchFetchController = useRef<AbortController | null>(null);
+  const prefetchDocRef = useRef(documentId);
+  prefetchDocRef.current = documentId;
+  const applyPrefetchStatus = (
+    next: SpeechPrefetchStatus,
+    seq?: number,
+    syncChild = false,
+  ) => {
+    if (prefetchDocRef.current !== next.documentId) return;
+    if (seq !== undefined) {
+      if (seq < prefetchStatusSeq.current) return;
+      prefetchStatusSeq.current = seq;
+    } else {
+      prefetchFetchController.current?.abort();
+      prefetchFetchController.current = null;
+      prefetchStatusSeq.current++;
+    }
+    setPrefetchStatus(next);
+    if (syncChild) setSyncedPrefetchSeq((n) => n + 1);
+  };
+  const refreshPrefetchStatus = (targetDocId: string, syncChild = false) => {
+    if (
+      !targetDocId ||
+      prefetchDocRef.current !== targetDocId ||
+      typeof api.speechPrefetchStatus !== "function"
+    )
+      return;
+    prefetchFetchController.current?.abort();
+    const controller = new AbortController();
+    prefetchFetchController.current = controller;
+    const seq = ++prefetchStatusSeq.current;
+    void api
+      .speechPrefetchStatus(targetDocId, controller.signal)
+      .then((next) => {
+        if (!controller.signal.aborted) {
+          applyPrefetchStatus(next, seq, syncChild);
+        }
+      })
+      .catch(() => {});
+  };
+  const handlePrefetchMutationStart = (targetDocId: string) => {
+    if (prefetchDocRef.current !== targetDocId) return;
+    prefetchFetchController.current?.abort();
+    prefetchFetchController.current = null;
+    prefetchStatusSeq.current++;
+  };
+  const handlePrefetchMutationSettled = (targetDocId: string) => {
+    refreshPrefetchStatus(targetDocId, true);
+  };
   const stop = () => {
     request.current++;
     autoPlayGeneration.current++;
@@ -412,6 +366,7 @@ export function ReadAloud({
   const close = () => {
     stop();
     setEditing(false);
+    setPrefetchOpen(false);
     setRateOpen(false);
     setSaveError("");
     setSelected(undefined);
@@ -436,7 +391,7 @@ export function ReadAloud({
     }
     if (!current) return;
     if (current.revision === saved.revision) {
-      if (!pendingSave) player.current?.applyRevision(saved.revision);
+      if (!getPendingSpeechSave()) player.current?.applyRevision(saved.revision);
       return;
     }
     if (changesSpeechService(current, saved) || needsSetup(saved)) {
@@ -522,7 +477,7 @@ export function ReadAloud({
       if (outcome.state === "saved") syncExternalConfig(outcome.config);
     },
     onConfigSynced: (saved, isOrigin) => {
-      if (!isOrigin && !pendingSave) syncExternalConfig(saved);
+      if (!isOrigin && !getPendingSpeechSave()) syncExternalConfig(saved);
     },
   };
   useLayoutEffect(() => {
@@ -535,14 +490,11 @@ export function ReadAloud({
         configHandler.current.onConfigSynced(saved, isOrigin),
     };
     listenerRef.current = listener;
-    configListeners.add(listener);
-    setSaving(!!pendingSave);
+    const unsubscribe = subscribeSpeechConfig(listener);
+    setSaving(!!getPendingSpeechSave());
     return () => {
-      configListeners.delete(listener);
+      unsubscribe();
       listenerRef.current = null;
-      if (!configListeners.size && !pendingSave) {
-        latestConfig = undefined;
-      }
     };
   }, []);
   useLayoutEffect(() => {
@@ -562,9 +514,80 @@ export function ReadAloud({
     pendingTarget.current = false;
     if (!player.current) currentParagraph.current = undefined;
     setEditing(false);
+    setPrefetchOpen(false);
     setRateOpen(false);
     player.current?.pauseIfActive();
   }, [active]);
+  useEffect(() => {
+    prefetchFetchController.current?.abort();
+    prefetchFetchController.current = null;
+    prefetchStatusSeq.current++;
+    setPrefetchStatus(undefined);
+    setSyncedPrefetchSeq(0);
+  }, [documentId]);
+  useEffect(() => {
+    if (
+      !active ||
+      !enabled ||
+      !pdf ||
+      !documentId ||
+      typeof api.speechPrefetchStatus !== "function"
+    ) {
+      if (!enabled || !pdf || !documentId) {
+        prefetchFetchController.current?.abort();
+        prefetchFetchController.current = null;
+        prefetchStatusSeq.current++;
+        setPrefetchStatus(undefined);
+      }
+      return;
+    }
+    if (prefetchOpen) return;
+    refreshPrefetchStatus(documentId, false);
+    return () => {
+      prefetchFetchController.current?.abort();
+      prefetchFetchController.current = null;
+    };
+  }, [active, enabled, pdf, documentId, prefetchOpen]);
+  const prefetchRunning = prefetchStatus?.state === "running";
+  useEffect(() => {
+    if (
+      !active ||
+      !enabled ||
+      !pdf ||
+      !documentId ||
+      !prefetchRunning ||
+      prefetchOpen ||
+      typeof api.speechPrefetchStatus !== "function"
+    )
+      return;
+    let live = true;
+    let timer: number | undefined;
+    let controller: AbortController | undefined;
+    const poll = () => {
+      const seq = ++prefetchStatusSeq.current;
+      controller = new AbortController();
+      void api
+        .speechPrefetchStatus(documentId, controller.signal)
+        .then((next) => {
+          if (!live || controller?.signal.aborted) return;
+          applyPrefetchStatus(next, seq);
+          if (next.state === "running") {
+            timer = window.setTimeout(poll, 2000);
+          }
+        })
+        .catch(() => {
+          if (live && !controller?.signal.aborted) {
+            timer = window.setTimeout(poll, 2000);
+          }
+        });
+    };
+    timer = window.setTimeout(poll, 2000);
+    return () => {
+      live = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [active, enabled, pdf, documentId, prefetchRunning, prefetchOpen]);
   useLayoutEffect(() => {
     player.current?.setRate(rate);
   }, [rate]);
@@ -581,7 +604,7 @@ export function ReadAloud({
   const recoverConfigConflict = async () => {
     stop();
     const serial = request.current;
-    const pending = pendingSave;
+    const pending = getPendingSpeechSave();
     setEditing(false);
     setError("");
     setSaveError("");
@@ -601,12 +624,12 @@ export function ReadAloud({
         }
         fresh = result.config;
       } else {
-        const epoch = configEpoch;
+        const epoch = getSpeechConfigEpoch();
         inFlightGet.current = true;
         const fetched = await api.speechConfig();
         if (serial !== request.current) return;
         inFlightGet.current = false;
-        const activeSave = pendingSave;
+        const activeSave = getPendingSpeechSave();
         if (activeSave) {
           awaitingSave.current = activeSave.result;
           const result = await activeSave.result;
@@ -619,20 +642,21 @@ export function ReadAloud({
             return;
           }
           fresh = result.config;
-        } else if (epoch !== configEpoch) {
-          if (!latestConfig) {
+        } else if (epoch !== getSpeechConfigEpoch()) {
+          const synced = getLatestSpeechConfig();
+          if (!synced) {
             setConfig(undefined);
             setError(t("无法确认朗读设置，请重试。"));
             return;
           }
-          fresh = latestConfig;
+          fresh = synced;
         } else {
           fresh = fetched;
           if (listenerRef.current)
-            publishSyncedConfig(fetched, listenerRef.current);
+            publishSyncedSpeechConfig(fetched, listenerRef.current);
           else {
-            configEpoch++;
-            latestConfig = fetched;
+            bumpSpeechConfigEpoch();
+            setLatestSpeechConfig(fetched);
           }
         }
       }
@@ -650,7 +674,7 @@ export function ReadAloud({
 
   const start = (saved: SpeechConfig, target?: Target | SpeechStart) => {
     if (!activeRef.current) return;
-    const pending = pendingSave;
+    const pending = getPendingSpeechSave();
     if (pending) {
       stop();
       const serial = request.current;
@@ -724,6 +748,7 @@ export function ReadAloud({
             reader: reader!,
             highlight,
             start: startTarget!,
+            ...(documentId ? { documentId } : {}),
           },
       saved.revision,
       rateRef.current,
@@ -772,7 +797,7 @@ export function ReadAloud({
     else player.current?.pause();
   };
   useLayoutEffect(() => {
-    if (!active || !enabled || editing || !playback || playback.error) return;
+    if (!active || !enabled || editing || prefetchOpen || !playback || playback.error) return;
     const key = (event: KeyboardEvent) => {
       if (!playbackSpace(event)) return;
       event.preventDefault();
@@ -781,7 +806,7 @@ export function ReadAloud({
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [active, enabled, editing, playback]);
+  }, [active, enabled, editing, prefetchOpen, playback]);
   const acceptConfig = (result: SaveResult) => {
     setEditing(false);
     if (result.state !== "saved") {
@@ -825,8 +850,8 @@ export function ReadAloud({
     setError("");
     setSaveError("");
     setEditing(false);
-    const pending = pendingSave;
-    const requireConfirm = configUnconfirmed || needsConfirm.current;
+    const pending = getPendingSpeechSave();
+    const requireConfirm = isSpeechConfigUnconfirmed() || needsConfirm.current;
     if (
       target !== undefined &&
       enabled &&
@@ -849,23 +874,24 @@ export function ReadAloud({
         if (awaitingSave.current === pending.result)
           awaitingSave.current = undefined;
       } else {
-        const epoch = configEpoch;
+        const epoch = getSpeechConfigEpoch();
         inFlightGet.current = true;
         const fetched = await api.speechConfig();
         if (serial !== request.current) return;
         inFlightGet.current = false;
-        const activeSave = pendingSave;
+        const activeSave = getPendingSpeechSave();
         if (activeSave) {
           awaitingSave.current = activeSave.result;
           result = await activeSave.result;
           if (awaitingSave.current === activeSave.result)
             awaitingSave.current = undefined;
-        } else if (epoch !== configEpoch) {
-          result = latestConfig
-            ? { state: "saved", config: latestConfig }
+        } else if (epoch !== getSpeechConfigEpoch()) {
+          const synced = getLatestSpeechConfig();
+          result = synced
+            ? { state: "saved", config: synced }
             : { state: "unknown", message: t("无法确认朗读设置，请重试。") };
         } else {
-          latestConfig = fetched;
+          setLatestSpeechConfig(fetched);
           result = { state: "saved", config: fetched };
         }
       }
@@ -874,11 +900,11 @@ export function ReadAloud({
       const saved = acceptConfig(result);
       if (!saved) return;
       if (requireConfirm) {
-        configUnconfirmed = false;
+        setSpeechConfigUnconfirmed(false);
         needsConfirm.current = false;
         currentParagraph.current = undefined;
         if (listenerRef.current)
-          publishSyncedConfig(saved, listenerRef.current);
+          publishSyncedSpeechConfig(saved, listenerRef.current);
         setSaveError(t("朗读设置已更新，请确认后重新开始。"));
         return;
       }
@@ -907,13 +933,13 @@ export function ReadAloud({
   };
   useImperativeHandle(ref, () => ({ read: (target) => void show(target) }));
   const saveSettings = async (draft: SpeechUpdate, preview: boolean) => {
-    if (!config || pendingSave || !listenerRef.current) return;
+    if (!config || getPendingSpeechSave() || !listenerRef.current) return;
     const serial = request.current;
     const activePlayer = player.current;
     previewPending.current = preview;
     setSaveError("");
     try {
-      const pending = startSharedSave(config, draft, listenerRef.current);
+      const pending = startSharedSpeechSave(config, draft, listenerRef.current);
       const result = await pending.result;
       if (result.state === "rejected") {
         if (result.config) {
@@ -1169,12 +1195,75 @@ export function ReadAloud({
               ))}
             </SelectContent>
           </Select>
+          {pdf && documentId && (
+            <Popover
+              open={prefetchOpen}
+              onOpenChange={(open) => {
+                if (open) setEditing(false);
+                setPrefetchOpen(open);
+              }}
+            >
+              <PopoverTrigger
+                render={
+                  <Button
+                    size="icon-sm"
+                    variant={prefetchRunning ? "secondary" : "ghost"}
+                    aria-label={t("预下载语音")}
+                    title={
+                      prefetchRunning && prefetchStatus
+                        ? t("预下载中（{{completed}}/{{total}}）", {
+                            completed: prefetchStatus.completed,
+                            total: prefetchStatus.total,
+                          })
+                        : t("预下载本文语音")
+                    }
+                  />
+                }
+              >
+                {prefetchRunning ? (
+                  <LoaderCircle className="motion-safe:animate-spin" />
+                ) : (
+                  <Download />
+                )}
+              </PopoverTrigger>
+              <PopoverContent
+                side="top"
+                align="end"
+                className="max-h-[var(--available-height)] w-80 max-w-[calc(100vw-1rem)] overflow-y-auto p-3"
+              >
+                <PopoverTitle>{t("预下载语音")}</PopoverTitle>
+                <SpeechPrefetchPanel
+                  documentId={documentId}
+                  skipMath={skipMath}
+                  reflow={reflow}
+                  pagesTotal={reader?.getPageCount?.()}
+                  scope={prefetchScope}
+                  onScopeChange={onPrefetchScopeChange}
+                  reader={reader}
+                  config={config}
+                  syncedStatus={prefetchStatus}
+                  syncedStatusSeq={syncedPrefetchSeq}
+                  onOpenSettings={() => {
+                    setPrefetchOpen(false);
+                    setSaveError("");
+                    setEditing(true);
+                  }}
+                  onConfigConflict={() => void recoverConfigConflict()}
+                  onStatusChange={applyPrefetchStatus}
+                  onMutationStart={handlePrefetchMutationStart}
+                  onMutationSettled={handlePrefetchMutationSettled}
+                />
+              </PopoverContent>
+            </Popover>
+          )}
           <Popover
             open={editing}
             onOpenChange={(open) => {
               if (open && saving) return;
-              if (open) setSaveError("");
-              else previewPending.current = false;
+              if (open) {
+                setPrefetchOpen(false);
+                setSaveError("");
+              } else previewPending.current = false;
               setEditing(open);
             }}
           >

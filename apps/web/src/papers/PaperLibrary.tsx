@@ -125,6 +125,8 @@ import { usePaperUI } from "./state";
 import { PaperDetail } from "./PaperDetail";
 import { DetailSheet, useClickIntent } from "../DetailSheet";
 import { ExportDocumentDialog } from "../ExportDocumentDialog";
+import { SpeechPrefetchDialog } from "../speech/SpeechPrefetchPanel";
+import { processingPagesTotal } from "../speech/prefetch";
 import { PaperMenuItems, type PaperMenuActions } from "./PaperMenu";
 import { CategoryDialog } from "./CategoryDialog";
 import { CitationDialog } from "./CitationDialog";
@@ -231,6 +233,9 @@ export function PaperLibrary({
     ],
   );
   const [exportDocuments, setExportDocuments] = useState<Document[] | null>(
+    null,
+  );
+  const [prefetchSpeechDoc, setPrefetchSpeechDoc] = useState<Document | null>(
     null,
   );
   const [merging, setMerging] = useState<Document[] | null>(null);
@@ -532,6 +537,7 @@ export function PaperLibrary({
   };
   const actions: PaperMenuActions = {
     export: (doc) => setExportDocuments([doc]),
+    prefetchSpeech: (doc) => setPrefetchSpeechDoc(doc),
     open: openDocument,
     addAttachment: (doc, kind) => {
       useAttachments.setState({ selected: null });
@@ -1188,6 +1194,14 @@ export function PaperLibrary({
           key={exportDocuments.map((doc) => doc.id).join()}
           documents={exportDocuments}
           onClose={() => setExportDocuments(null)}
+        />
+      )}
+      {prefetchSpeechDoc && (
+        <SpeechPrefetchDialog
+          key={prefetchSpeechDoc.id}
+          document={prefetchSpeechDoc}
+          pagesTotal={processingPagesTotal(jobs.get(prefetchSpeechDoc.id))}
+          onClose={() => setPrefetchSpeechDoc(null)}
         />
       )}
       {exporting && (

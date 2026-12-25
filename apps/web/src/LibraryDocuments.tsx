@@ -26,6 +26,8 @@ import { toggleDocumentSelection, trashWithUndo } from "./library-actions";
 import { BookCoverImage } from "./book-cover";
 import { BookMenuItems } from "./BookMenu";
 import { ExportDocumentDialog } from "./ExportDocumentDialog";
+import { SpeechPrefetchDialog } from "./speech/SpeechPrefetchPanel";
+import { processingPagesTotal } from "./speech/prefetch";
 import { DocumentBatchBar } from "./DocumentBatchBar";
 import { CategoryDialog } from "./papers/CategoryDialog";
 import { addTags } from "./papers/actions";
@@ -95,6 +97,9 @@ export function LibraryDocuments({
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState(false);
   const [exportDocuments, setExportDocuments] = useState<Document[] | null>(
+    null,
+  );
+  const [prefetchSpeechDoc, setPrefetchSpeechDoc] = useState<Document | null>(
     null,
   );
   const [tagging, setTagging] = useState<string[] | null>(null);
@@ -451,6 +456,7 @@ export function LibraryDocuments({
                   usage: onUsage,
                   move: onMove,
                   export: (doc) => setExportDocuments([doc]),
+                  prefetchSpeech: (doc) => setPrefetchSpeechDoc(doc),
                   trash: (d) => void trash([d.id]),
                 }}
               />
@@ -469,6 +475,16 @@ export function LibraryDocuments({
           key={exportDocuments.map((doc) => doc.id).join()}
           documents={exportDocuments}
           onClose={() => setExportDocuments(null)}
+        />
+      )}
+      {prefetchSpeechDoc && (
+        <SpeechPrefetchDialog
+          key={prefetchSpeechDoc.id}
+          document={prefetchSpeechDoc}
+          pagesTotal={processingPagesTotal(
+            jobs.find((job) => job.documentId === prefetchSpeechDoc.id),
+          )}
+          onClose={() => setPrefetchSpeechDoc(null)}
         />
       )}
       {tagging && (
