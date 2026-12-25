@@ -331,7 +331,7 @@ func (conn speechConnection) request(ctx context.Context, text string) (*http.Re
 
 const maxSpeechAudio = 12 << 20
 
-var speechSynthTimeout = 45 * time.Second
+var speechSynthTimeout = 60 * time.Second
 
 func speechLanguage(text string) string {
 	if strings.ContainsFunc(text, func(char rune) bool { return unicode.Is(unicode.Han, char) }) {
@@ -491,12 +491,12 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 	var res speechSynthResult
 	var writeErr error
 	if docID != "" {
-		res, cached, writeErr = s.synthesizeCachedSpeech(ctx, docID, conn, input.Text, bypassCache)
+		res, cached, writeErr = s.synthesizeCachedSpeech(ctx, docID, conn, input.Text, bypassCache, speechPriorityHigh)
 		if writeErr != nil && !errors.Is(writeErr, errSpeechCacheClearing) && !errors.Is(writeErr, errSpeechDocumentUnavailable) {
 			s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed", "requestId", rid, "documentId", docID, "provider", conn.Provider)
 		}
 	} else {
-		res = conn.synthesize(ctx, input.Text)
+		res = s.synthesizeWithPriority(ctx, conn, input.Text, speechPriorityHigh)
 	}
 	status = res.upstreamStatus
 	reason = res.reason
@@ -536,6 +536,7 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 		} else {
 			w.Header().Set("X-NeoRead-Speech-Cache", "miss")
 		}
+		s.touchSpeechLastPlayed(docID)
 	}
 	reason = "success"
 	if _, err := w.Write(res.audio); err != nil {

@@ -24,6 +24,20 @@ func speechCacheDoc(t *testing.T, s *Server) Document {
 	return organizationDoc(t, s)
 }
 
+func speechCacheDocNamed(t *testing.T, s *Server, name string) Document {
+	t.Helper()
+	raw := append(append([]byte(nil), sample(t, "reading-notes.pdf")...), []byte("\n% "+name+"\n")...)
+	w := upload(t, s, name+".pdf", raw)
+	if w.Code != 201 {
+		t.Fatalf("upload %s: %d %s", name, w.Code, w.Body.String())
+	}
+	var d Document
+	if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func speechCacheConfig(t *testing.T, s *Server, endpoint string, model, voice string, key *string) speechConfig {
 	t.Helper()
 	return saveSpeech(t, s, speechConfig{
@@ -1324,5 +1338,352 @@ func TestSpeechCacheStrictInputsFilesystemSafetyAndDocumentStates(t *testing.T) 
 	}
 	if got := request(t, s, http.MethodGet, "/api/documents/"+d.ID+"/speech/prefetch", nil); got.Code != 409 {
 		t.Fatalf("trashed document accepted: %d %s", got.Code, got.Body.String())
+	}
+}
+
+func TestSpeechServicePoolPrioritizesLivePlaybackOverPrefetch(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	releaseFirstTwo := make(chan struct{})
+	var entered atomic.Int32
+	var inFlight, maxInFlight atomic.Int32
+	orderMu := make(chan struct{}, 1)
+	orderMu <- struct{}{}
+	var order []string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cur := inFlight.Add(1)
+		for {
+			old := maxInFlight.Load()
+			if cur <= old || maxInFlight.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		<-orderMu
+		order = append(order, body.Input)
+		orderMu <- struct{}{}
+
+		if entered.Add(1) <= 2 {
+			<-releaseFirstTwo
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-prio-" + body.Input))
+	}))
+	defer upstream.Close()
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", nil)
+
+	// Start a 3-sentence prefetch occupying both slots; sentence 3 waits at low priority.
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", []string{"pf-1", "pf-2", "pf-3"}); w.Code != 200 {
+		t.Fatalf("start prefetch: %d %s", w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for entered.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if entered.Load() != 2 {
+		t.Fatalf("expected 2 concurrent prefetch workers, got %d", entered.Load())
+	}
+
+	// Queue a canceled high-priority waiter to verify cancellation does not leak slots.
+	cancelCtx, cancelWait := context.WithCancel(t.Context())
+	canceledDone := speechRequestAsync(s, cancelCtx, speechCacheInput(t, cfg, d.ID, "canceled-live"))
+	time.Sleep(25 * time.Millisecond)
+	cancelWait()
+	<-canceledDone
+
+	// Queue a real high-priority live playback request while both slots are busy.
+	liveDone := speechRequestAsync(s, t.Context(), speechCacheInput(t, cfg, d.ID, "live-urgent"))
+	time.Sleep(35 * time.Millisecond)
+
+	// Release the first two prefetch requests -> live-urgent must run BEFORE pf-3.
+	close(releaseFirstTwo)
+	liveRec := <-liveDone
+	if liveRec.Code != 200 || liveRec.Body.String() != "ID3-prio-live-urgent" {
+		t.Fatalf("live playback failed: %d %s", liveRec.Code, liveRec.Body.String())
+	}
+	status := waitSpeechPrefetch(t, s, d.ID, "completed")
+	if status.Completed != 3 {
+		t.Fatalf("prefetch did not finish: %+v", status)
+	}
+	if maxInFlight.Load() > 2 {
+		t.Fatalf("exceeded service concurrency cap 2: max=%d", maxInFlight.Load())
+	}
+	<-orderMu
+	gotOrder := append([]string(nil), order...)
+	orderMu <- struct{}{}
+	if len(gotOrder) != 4 || gotOrder[2] != "live-urgent" {
+		t.Fatalf("expected live-urgent to preempt queued pf-3, got order %v", gotOrder)
+	}
+}
+
+func TestSpeechVoicesDiscoveryAndSilentFallback(t *testing.T) {
+	s := testServer(t)
+	var mode atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/voices" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if mode.Load() == 1 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"voices":[{"id":"Vivian","name":"Vivian"},{"id":"Serena","name":"Serena"},{"id":"Vivian","name":"Duplicate"}]}`))
+	}))
+	defer upstream.Close()
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", nil)
+
+	body := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"revision":%q}`, cfg.BaseURL, cfg.Revision)
+	okRes := request(t, s, http.MethodPost, "/api/speech/voices", strings.NewReader(body))
+	var catalog speechVoiceCatalog
+	if okRes.Code != 200 || json.Unmarshal(okRes.Body.Bytes(), &catalog) != nil || len(catalog.Voices) != 2 || catalog.Voices[0].ID != "Vivian" || catalog.Voices[1].ID != "Serena" {
+		t.Fatalf("voices discovery failed: %d %s", okRes.Code, okRes.Body.String())
+	}
+
+	// Upstream 404 must silently return 200 with empty list so UI keeps manual input.
+	mode.Store(1)
+	fallbackRes := request(t, s, http.MethodPost, "/api/speech/voices", strings.NewReader(body))
+	var emptyCatalog speechVoiceCatalog
+	if fallbackRes.Code != 200 || json.Unmarshal(fallbackRes.Body.Bytes(), &emptyCatalog) != nil || len(emptyCatalog.Voices) != 0 {
+		t.Fatalf("expected silent empty voices on 404, got %d %s", fallbackRes.Code, fallbackRes.Body.String())
+	}
+
+	// Stale revision must return 409 speech_config_conflict.
+	staleBody := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"revision":"stale-rev"}`, cfg.BaseURL)
+	staleRes := request(t, s, http.MethodPost, "/api/speech/voices", strings.NewReader(staleBody))
+	if staleRes.Code != 409 || !strings.Contains(staleRes.Body.String(), `"code":"speech_config_conflict"`) {
+		t.Fatalf("expected 409 conflict on stale revision, got %d %s", staleRes.Code, staleRes.Body.String())
+	}
+}
+
+func TestSpeechCacheManifestSummaryAndIntegrity(t *testing.T) {
+	s := testServer(t)
+	docFull := speechCacheDocNamed(t, s, "full-paper")
+	docPartial := speechCacheDocNamed(t, s, "partial-paper")
+	docLegacy := speechCacheDocNamed(t, s, "legacy-paper")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-manifest-audio"))
+	}))
+	defer upstream.Close()
+
+	cfgA := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", nil)
+
+	// 1. Full document prefetch -> readyForActiveConfig = true.
+	if w := speechCacheStartPrefetch(t, s, docFull, cfgA, "translation", []string{"句一。", "句二。"}); w.Code != 200 {
+		t.Fatalf("start full: %d %s", w.Code, w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, docFull.ID, "completed")
+
+	// 2. Partial document prefetch (completeDocument: false) -> readyForActiveConfig = false.
+	partialBody := fmt.Sprintf(`{"revision":%q,"scope":"source","completeDocument":false,"texts":["部分句。"]}`, cfgA.Revision)
+	if w := request(t, s, http.MethodPost, "/api/documents/"+docPartial.ID+"/speech/prefetch", strings.NewReader(partialBody)); w.Code != 200 {
+		t.Fatalf("start partial: %d %s", w.Code, w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, docPartial.ID, "completed")
+
+	// Invalid completeDocument (null) must return 400.
+	badComplete := fmt.Sprintf(`{"revision":%q,"scope":"source","completeDocument":null,"texts":["a"]}`, cfgA.Revision)
+	if w := request(t, s, http.MethodPost, "/api/documents/"+docPartial.ID+"/speech/prefetch", strings.NewReader(badComplete)); w.Code != 400 {
+		t.Fatalf("expected 400 on null completeDocument, got %d", w.Code)
+	}
+
+	// 3. Legacy audio cache without manifest.json -> unverified = true, readyForActiveConfig = false, files kept.
+	if res := speechCacheCall(t, s, cfgA, docLegacy.ID, "旧缓存句。"); res.Code != 200 {
+		t.Fatalf("seed legacy: %d", res.Code)
+	}
+	_ = os.Remove(filepath.Join(s.Store.Root, "cache", docLegacy.ID, "speech", speechManifestFile))
+
+	getSummary := func() map[string]speechCacheDocumentSummary {
+		w := request(t, s, http.MethodGet, "/api/speech/cache", nil)
+		if w.Code != 200 {
+			t.Fatalf("GET /api/speech/cache: %d %s", w.Code, w.Body.String())
+		}
+		var sum speechCacheLibrarySummary
+		if err := json.Unmarshal(w.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		byID := make(map[string]speechCacheDocumentSummary, len(sum.Documents))
+		for _, item := range sum.Documents {
+			byID[item.DocumentID] = item
+		}
+		return byID
+	}
+
+	m := getSummary()
+	if !m[docFull.ID].ReadyForActiveConfig || len(m[docFull.ID].ReadyScopes) != 1 || m[docFull.ID].ReadyScopes[0] != "translation" {
+		t.Fatalf("full doc not marked ready: %+v", m[docFull.ID])
+	}
+	if m[docPartial.ID].ReadyForActiveConfig || len(m[docPartial.ID].Entries) != 1 || m[docPartial.ID].Entries[0].Complete {
+		t.Fatalf("partial doc falsely marked ready: %+v", m[docPartial.ID])
+	}
+	if !m[docLegacy.ID].Unverified || m[docLegacy.ID].ReadyForActiveConfig || m[docLegacy.ID].CacheFiles != 1 {
+		t.Fatalf("legacy cache not marked unverified: %+v", m[docLegacy.ID])
+	}
+	// Never-opened, never-played document must have empty lastActivityAt.
+	if m[docFull.ID].LastActivityAt != "" {
+		t.Fatalf("unopened doc should have empty lastActivityAt, got %q", m[docFull.ID].LastActivityAt)
+	}
+	// Playing from cache updates lastPlayedAt / lastActivityAt.
+	if hit := speechCacheCall(t, s, cfgA, docFull.ID, "句一。"); hit.Code != 200 || hit.Header().Get("X-NeoRead-Speech-Cache") != "hit" {
+		t.Fatalf("expected cache hit: %d", hit.Code)
+	}
+	m = getSummary()
+	if m[docFull.ID].LastPlayedAt == "" || m[docFull.ID].LastActivityAt == "" {
+		t.Fatalf("cache playback did not update lastPlayedAt: %+v", m[docFull.ID])
+	}
+
+	// Switch voice -> readyForActiveConfig turns false; switch back -> restored true.
+	cfgB := saveSpeech(t, s, speechConfig{
+		Provider: cfgA.Provider,
+		BaseURL:  cfgA.BaseURL,
+		Model:    cfgA.Model,
+		Voice:    "Ryan",
+		Revision: cfgA.Revision,
+	}, nil)
+	if getSummary()[docFull.ID].ReadyForActiveConfig {
+		t.Fatal("readyForActiveConfig stayed true after voice switch")
+	}
+	_ = saveSpeech(t, s, speechConfig{
+		Provider: cfgA.Provider,
+		BaseURL:  cfgA.BaseURL,
+		Model:    cfgA.Model,
+		Voice:    "Vivian",
+		Revision: cfgB.Revision,
+	}, nil)
+	if !getSummary()[docFull.ID].ReadyForActiveConfig {
+		t.Fatal("readyForActiveConfig did not restore when switching back to original voice")
+	}
+
+	// Deleting a single cached sentence file must immediately invalidate verified/ready.
+	missingKey := speechCacheKey(cfgA, "句二。")
+	if err := os.Remove(filepath.Join(s.Store.Root, "cache", docFull.ID, "speech", missingKey+".mp3")); err != nil {
+		t.Fatal(err)
+	}
+	afterMissing := getSummary()[docFull.ID]
+	if afterMissing.ReadyForActiveConfig || afterMissing.Entries[0].Verified {
+		t.Fatalf("missing single audio file still reported ready/verified: %+v", afterMissing)
+	}
+
+	// Trashing document must preserve speech cache; permanent delete removes it.
+	if w := request(t, s, http.MethodPost, "/api/documents/"+docLegacy.ID+"/trash", nil); w.Code != 200 {
+		t.Fatalf("trash legacy: %d", w.Code)
+	}
+	trashedSummary := getSummary()[docLegacy.ID]
+	if !trashedSummary.Trashed || trashedSummary.CacheFiles != 1 {
+		t.Fatalf("trashing cleared cache unexpectedly: %+v", trashedSummary)
+	}
+}
+
+func TestSpeechCacheBatchAndScopedDelete(t *testing.T) {
+	s := testServer(t)
+	docScoped := speechCacheDocNamed(t, s, "scoped-paper")
+	docPlaying := speechCacheDocNamed(t, s, "playing-paper")
+	docDownloading := speechCacheDocNamed(t, s, "downloading-paper")
+
+	dlStarted := make(chan struct{})
+	dlRelease := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Input == "hold-download" {
+			close(dlStarted)
+			<-dlRelease
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-batch-" + body.Input))
+	}))
+	defer upstream.Close()
+
+	cfgA := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", nil)
+	// Seed translation + both scopes (sharing sentence "共享句。") on docScoped with Voice A,
+	// plus another voice (Voice B) on docScoped.
+	if w := speechCacheStartPrefetch(t, s, docScoped, cfgA, "translation", []string{"共享句。", "仅译文。"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, docScoped.ID, "completed")
+	if w := speechCacheStartPrefetch(t, s, docScoped, cfgA, "both", []string{"共享句。", "仅原文。"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, docScoped.ID, "completed")
+
+	cfgB := saveSpeech(t, s, speechConfig{
+		Provider: cfgA.Provider,
+		BaseURL:  cfgA.BaseURL,
+		Model:    cfgA.Model,
+		Voice:    "Ryan",
+		Revision: cfgA.Revision,
+	}, nil)
+	if w := speechCacheStartPrefetch(t, s, docScoped, cfgB, "source", []string{"Ryan only."}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, docScoped.ID, "completed")
+
+	// Seed docPlaying and start active download on docDownloading.
+	if w := speechCacheStartPrefetch(t, s, docPlaying, cfgB, "translation", []string{"播放中句。"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, docPlaying.ID, "completed")
+	if w := speechCacheStartPrefetch(t, s, docDownloading, cfgB, "translation", []string{"hold-download"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	<-dlStarted
+	defer close(dlRelease)
+
+	// Batch delete: scoped delete of Voice A "translation" on docScoped + full delete on docPlaying (playing) + full delete on docDownloading (downloading).
+	cfgAKey := speechConfigKey(cfgA)
+	payload, _ := json.Marshal(struct {
+		Targets            []speechCacheDeleteTarget `json:"targets"`
+		PlayingDocumentIDs []string                  `json:"playingDocumentIds"`
+	}{
+		Targets: []speechCacheDeleteTarget{
+			{DocumentID: docScoped.ID, ConfigKey: cfgAKey, Scope: "translation"},
+			{DocumentID: docPlaying.ID},
+			{DocumentID: docDownloading.ID},
+		},
+		PlayingDocumentIDs: []string{docPlaying.ID},
+	})
+	rec := request(t, s, http.MethodPost, "/api/speech/cache/delete", bytes.NewReader(payload))
+	var res speechCacheBatchDeleteResult
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &res) != nil {
+		t.Fatalf("batch delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if res.DeletedCount != 1 || len(res.Failed) != 2 {
+		t.Fatalf("unexpected batch delete summary: %+v", res)
+	}
+	reasons := map[string]string{}
+	for _, f := range res.Failed {
+		reasons[f.DocumentID] = f.ReasonCode
+	}
+	if reasons[docPlaying.ID] != "playing" || reasons[docDownloading.ID] != "downloading" {
+		t.Fatalf("wrong skip reasons: %+v", res.Failed)
+	}
+
+	// Verify scoped delete removed "仅译文。", kept shared "共享句。", kept Voice A "both", kept Voice B "Ryan only.", and kept original document intact.
+	if s.hasSpeechCache(docScoped.ID, speechCacheKey(cfgA, "仅译文。")) {
+		t.Fatal("deleted scope unique clip still exists")
+	}
+	if !s.hasSpeechCache(docScoped.ID, speechCacheKey(cfgA, "共享句。")) {
+		t.Fatal("shared clip referenced by another scope was erroneously deleted")
+	}
+	if !s.hasSpeechCache(docScoped.ID, speechCacheKey(cfgB, "Ryan only.")) {
+		t.Fatal("other voice clip was erroneously deleted")
+	}
+	if _, err := s.Store.Document(docScoped.ID); err != nil {
+		t.Fatalf("original document affected by cache delete: %v", err)
+	}
+	// Playing document's cache must remain untouched.
+	if !s.hasSpeechCache(docPlaying.ID, speechCacheKey(cfgB, "播放中句。")) {
+		t.Fatal("playing document cache was deleted")
 	}
 }

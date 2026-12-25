@@ -20,6 +20,10 @@ type speechCatalog struct {
 	Models []speechOption `json:"models"`
 }
 
+type speechVoiceCatalog struct {
+	Voices []speechOption `json:"voices"`
+}
+
 func (profile speechProfile) catalogRequest(ctx context.Context, endpoint string) ([]byte, int) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -150,4 +154,102 @@ func (s *Server) speechModels(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	respond(w, 200, speechCatalog{Models: models})
+}
+
+func catalogVoiceOptions(data []byte) []speechOption {
+	var rows []json.RawMessage
+	if json.Unmarshal(data, &rows) != nil {
+		var envelope struct {
+			Voices []json.RawMessage `json:"voices"`
+			Data   []json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(data, &envelope) != nil {
+			return nil
+		}
+		if len(envelope.Voices) > 0 {
+			rows = envelope.Voices
+		} else {
+			rows = envelope.Data
+		}
+	}
+	options := make([]speechOption, 0, len(rows))
+	seen := make(map[string]bool)
+	for _, row := range rows {
+		var item struct {
+			ID      string `json:"id"`
+			VoiceID string `json:"voice_id"`
+			Name    string `json:"name"`
+		}
+		if len(row) != 0 && row[0] == '"' {
+			if json.Unmarshal(row, &item.ID) != nil {
+				continue
+			}
+		} else if json.Unmarshal(row, &item) != nil {
+			continue
+		}
+		if item.ID == "" {
+			item.ID = item.VoiceID
+		}
+		item.ID, item.Name = strings.TrimSpace(item.ID), strings.TrimSpace(item.Name)
+		if item.ID == "" || seen[item.ID] || len(item.ID) > 512 || strings.ContainsAny(item.ID, "\r\n\x00") {
+			continue
+		}
+		if len(item.Name) > 512 || strings.ContainsAny(item.Name, "\r\n\x00") {
+			item.Name = ""
+		}
+		options = append(options, speechOption{ID: item.ID, Name: item.Name})
+		seen[item.ID] = true
+		if len(options) >= 300 {
+			break
+		}
+	}
+	return options
+}
+
+func (s *Server) speechVoices(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Provider string  `json:"provider"`
+		BaseURL  string  `json:"baseUrl"`
+		Revision string  `json:"revision"`
+		Key      *string `json:"key"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	profile := speechProfile{speechConfig: speechConfig{Provider: input.Provider, BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")}}
+	if !profile.validEndpoint() {
+		fail(w, 400, "朗读地址无效")
+		return
+	}
+	conn, ok := s.readSpeechConfig(w)
+	if !ok {
+		return
+	}
+	if conn.Revision != input.Revision {
+		failWithCode(w, 409, "朗读设置已更改，请重新打开", "speech_config_conflict")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if profile.Provider != "openai" && profile.Provider != "kokoro" {
+		respond(w, 200, speechVoiceCatalog{Voices: []speechOption{}})
+		return
+	}
+	saved := conn.profile(profile.Provider, profile.BaseURL)
+	if !profile.setKey(w, input.Key, saved.Key) || !profile.ready(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	data, status := profile.catalogRequest(ctx, profile.BaseURL+"/audio/voices")
+	if r.Context().Err() != nil {
+		return
+	}
+	voices := catalogVoiceOptions(data)
+	if len(voices) == 0 {
+		s.diagnosticEvent(slog.LevelInfo, "speech.catalog.unavailable", "requestId", requestID(r.Context()), "provider", profile.Provider, "phase", "voices", "upstreamStatus", status, "durationMs", time.Since(started).Milliseconds())
+		respond(w, 200, speechVoiceCatalog{Voices: []speechOption{}})
+		return
+	}
+	respond(w, 200, speechVoiceCatalog{Voices: voices})
 }

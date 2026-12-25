@@ -2965,6 +2965,148 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/speech/voices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SpeechCatalogInput"];
+                };
+            };
+            responses: {
+                /** @description Available voices from an OpenAI-compatible speech server (empty when unsupported) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechVoiceCatalog"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/speech/cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Summarize cached speech audio and verified completion manifests across all documents */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Library-wide speech cache summary */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechCacheLibrarySummary"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/speech/cache/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manually delete selected speech cache documents or specific voice/scope entries, skipping active playback or downloads */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SpeechCacheBatchDeleteInput"];
+                };
+            };
+            responses: {
+                /** @description Batch speech cache deletion result with per-item skip/failure reasons */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechCacheBatchDeleteResult"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/speech": {
         parameters: {
             query?: never;
@@ -8633,6 +8775,7 @@ export interface components {
         SpeechPrefetchInput: {
             revision: string;
             scope: components["schemas"]["SpeechPrefetchScope"];
+            completeDocument?: boolean;
             texts: string[];
         };
         SpeechPrefetchStatus: {
@@ -8672,6 +8815,76 @@ export interface components {
         SpeechCacheClearResult: {
             removedFiles: number;
             removedBytes: number;
+        };
+        SpeechVoiceCatalog: {
+            voices: components["schemas"]["SpeechOption"][];
+        };
+        SpeechCacheEntrySummary: {
+            configKey: string;
+            provider: string;
+            baseUrl?: string;
+            model?: string;
+            voice?: string;
+            scope: components["schemas"]["SpeechPrefetchScope"];
+            complete: boolean;
+            verified: boolean;
+            matchesActiveConfig: boolean;
+            sentenceCount: number;
+            presentFiles: number;
+            bytes: number;
+            completedAt: string;
+        };
+        SpeechCacheDocumentSummary: {
+            documentId: string;
+            title: string;
+            library: string;
+            type: string;
+            trashed?: boolean;
+            readyForActiveConfig: boolean;
+            readyScopes?: components["schemas"]["SpeechPrefetchScope"][];
+            readyCompletedAt?: string;
+            unverified: boolean;
+            running: boolean;
+            cacheFiles: number;
+            cacheBytes: number;
+            diskBytes: number;
+            residualFiles?: number;
+            lastOpenedAt?: string;
+            lastPlayedAt?: string;
+            lastActivityAt?: string;
+            entries: components["schemas"]["SpeechCacheEntrySummary"][];
+        };
+        SpeechCacheLibrarySummary: {
+            activeConfigKey?: string;
+            activeProvider?: string;
+            activeModel?: string;
+            activeVoice?: string;
+            totalDocuments: number;
+            totalFiles: number;
+            totalBytes: number;
+            documents: components["schemas"]["SpeechCacheDocumentSummary"][];
+        };
+        SpeechCacheDeleteTarget: {
+            documentId: string;
+            configKey?: string;
+            scope?: components["schemas"]["SpeechPrefetchScope"];
+        };
+        SpeechCacheBatchDeleteInput: {
+            targets: components["schemas"]["SpeechCacheDeleteTarget"][];
+            playingDocumentIds?: string[];
+        };
+        SpeechCacheDeleteFailure: {
+            documentId: string;
+            configKey?: string;
+            scope?: components["schemas"]["SpeechPrefetchScope"];
+            reasonCode: string;
+            message: string;
+        };
+        SpeechCacheBatchDeleteResult: {
+            deletedCount: number;
+            removedFiles: number;
+            removedBytes: number;
+            failed: components["schemas"]["SpeechCacheDeleteFailure"][];
         };
         OCRStatus: {
             systemAvailable: boolean;

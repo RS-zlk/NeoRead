@@ -86,6 +86,21 @@ export type SpeechCacheCheckResult =
   components["schemas"]["SpeechCacheCheckResult"];
 export type SpeechCacheClearResult =
   components["schemas"]["SpeechCacheClearResult"];
+export type SpeechVoiceCatalog = components["schemas"]["SpeechVoiceCatalog"];
+export type SpeechCacheEntrySummary =
+  components["schemas"]["SpeechCacheEntrySummary"];
+export type SpeechCacheDocumentSummary =
+  components["schemas"]["SpeechCacheDocumentSummary"];
+export type SpeechCacheLibrarySummary =
+  components["schemas"]["SpeechCacheLibrarySummary"];
+export type SpeechCacheDeleteTarget =
+  components["schemas"]["SpeechCacheDeleteTarget"];
+export type SpeechCacheBatchDeleteInput =
+  components["schemas"]["SpeechCacheBatchDeleteInput"];
+export type SpeechCacheDeleteFailure =
+  components["schemas"]["SpeechCacheDeleteFailure"];
+export type SpeechCacheBatchDeleteResult =
+  components["schemas"]["SpeechCacheBatchDeleteResult"];
 export function configureAPI(token: string) {
   sessionToken = token;
 }
@@ -1388,6 +1403,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
       signal,
+    }),
+  speechVoices: (
+    input: components["schemas"]["SpeechCatalogInput"],
+    signal: AbortSignal,
+  ) =>
+    request<SpeechVoiceCatalog>("/api/speech/voices", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal,
+    }),
+  speechCacheSummary: (signal?: AbortSignal) =>
+    request<SpeechCacheLibrarySummary>("/api/speech/cache", { signal }),
+  deleteSpeechCacheBatch: (input: SpeechCacheBatchDeleteInput) =>
+    request<SpeechCacheBatchDeleteResult>("/api/speech/cache/delete", {
+      method: "POST",
+      body: JSON.stringify(input),
     }),
   saveSpeechConfig: (config: SpeechUpdate) =>
     request<SpeechConfig>("/api/speech/config", {
