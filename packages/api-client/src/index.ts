@@ -87,6 +87,7 @@ export type SpeechCacheCheckResult =
 export type SpeechCacheClearResult =
   components["schemas"]["SpeechCacheClearResult"];
 export type SpeechVoiceCatalog = components["schemas"]["SpeechVoiceCatalog"];
+export type SpeechPreviewInput = components["schemas"]["SpeechPreviewInput"];
 export type SpeechCacheEntrySummary =
   components["schemas"]["SpeechCacheEntrySummary"];
 export type SpeechCacheDocumentSummary =
@@ -1413,6 +1414,14 @@ export const api = {
       body: JSON.stringify(input),
       signal,
     }),
+  previewSpeech: async (input: SpeechPreviewInput, signal: AbortSignal) => {
+    const response = await requestResponse("/api/speech/preview", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal,
+    });
+    return response.blob();
+  },
   speechCacheSummary: (signal?: AbortSignal) =>
     request<SpeechCacheLibrarySummary>("/api/speech/cache", { signal }),
   deleteSpeechCacheBatch: (input: SpeechCacheBatchDeleteInput) =>

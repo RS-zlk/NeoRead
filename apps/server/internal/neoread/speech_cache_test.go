@@ -1687,3 +1687,66 @@ func TestSpeechCacheBatchAndScopedDelete(t *testing.T) {
 		t.Fatal("playing document cache was deleted")
 	}
 }
+
+func TestSpeechPreviewDraftVoiceIsolationAndNoCache(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDocNamed(t, s, "preview-isolation")
+	var lastVoice, lastAuth, lastInput atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Voice string `json:"voice"`
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lastVoice.Store(body.Voice)
+		lastAuth.Store(r.Header.Get("Authorization"))
+		lastInput.Store(body.Input)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-preview-" + body.Voice))
+	}))
+	defer upstream.Close()
+
+	secret := "saved-preview-key"
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", &secret)
+
+	// Preview an unsaved voice (Ryan) without saving -> uses saved key on matching endpoint,
+	// does not mutate saved config, and writes nothing to disk cache.
+	previewBody := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"model":"qwen3-tts-0.6b","voice":"Ryan","revision":%q,"text":"Hello, preview."}`, cfg.BaseURL, cfg.Revision)
+	rec := request(t, s, http.MethodPost, "/api/speech/preview", strings.NewReader(previewBody))
+	if rec.Code != 200 || rec.Body.String() != "ID3-preview-Ryan" {
+		t.Fatalf("preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if lastVoice.Load() != "Ryan" || lastAuth.Load() != "Bearer saved-preview-key" || lastInput.Load() != "Hello, preview." {
+		t.Fatalf("unexpected upstream preview request: voice=%v auth=%v input=%v", lastVoice.Load(), lastAuth.Load(), lastInput.Load())
+	}
+	savedNow, err := s.loadSpeechConfig()
+	if err != nil || savedNow.Voice != "Vivian" || savedNow.Revision != cfg.Revision {
+		t.Fatalf("preview mutated saved config: %+v err=%v", savedNow, err)
+	}
+	if s.hasSpeechCache(d.ID, speechCacheKey(speechConfig{Provider: "openai", BaseURL: cfg.BaseURL, Model: "qwen3-tts-0.6b", Voice: "Ryan"}, "Hello, preview.")) {
+		t.Fatal("preview unexpectedly wrote to disk cache")
+	}
+
+	// Changing baseUrl must NOT inherit saved key from the previous endpoint.
+	otherUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-other-host"))
+	}))
+	defer otherUpstream.Close()
+	otherBody := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"model":"qwen3-tts-0.6b","voice":"Serena","revision":%q}`, otherUpstream.URL+"/v1", cfg.Revision)
+	otherRec := request(t, s, http.MethodPost, "/api/speech/preview", strings.NewReader(otherBody))
+	if otherRec.Code != 200 || lastAuth.Load() != "" {
+		t.Fatalf("saved key leaked to different preview endpoint: code=%d auth=%v", otherRec.Code, lastAuth.Load())
+	}
+
+	// Stale revision -> 409; oversized preview text -> 400.
+	staleBody := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"model":"qwen3-tts-0.6b","voice":"Ryan","revision":"stale"}`, cfg.BaseURL)
+	if stale := request(t, s, http.MethodPost, "/api/speech/preview", strings.NewReader(staleBody)); stale.Code != 409 || !strings.Contains(stale.Body.String(), `"code":"speech_config_conflict"`) {
+		t.Fatalf("expected 409 conflict on stale preview revision: %d %s", stale.Code, stale.Body.String())
+	}
+	tooLong := fmt.Sprintf(`{"provider":"openai","baseUrl":%q,"model":"qwen3-tts-0.6b","voice":"Ryan","revision":%q,"text":%q}`, cfg.BaseURL, cfg.Revision, strings.Repeat("字", 201))
+	if bad := request(t, s, http.MethodPost, "/api/speech/preview", strings.NewReader(tooLong)); bad.Code != 400 {
+		t.Fatalf("accepted >200 rune preview text: %d %s", bad.Code, bad.Body.String())
+	}
+}

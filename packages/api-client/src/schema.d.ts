@@ -3013,6 +3013,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/speech/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Audition a draft speech voice without saving settings or caching to disk */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SpeechPreviewInput"];
+                };
+            };
+            responses: {
+                /** @description Preview audio clip */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "audio/mpeg": string;
+                        "audio/wav": string;
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/speech/cache": {
         parameters: {
             query?: never;
@@ -8818,6 +8868,15 @@ export interface components {
         };
         SpeechVoiceCatalog: {
             voices: components["schemas"]["SpeechOption"][];
+        };
+        SpeechPreviewInput: {
+            provider: components["schemas"]["SpeechConnection"]["provider"];
+            baseUrl: string;
+            model: string;
+            voice: string;
+            revision: string;
+            key?: string;
+            text?: string;
         };
         SpeechCacheEntrySummary: {
             configKey: string;

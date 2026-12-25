@@ -3065,6 +3065,17 @@
             },
           },
         },
+      "/api/speech/preview":
+        {
+          "post": {
+            "summary": "Audition a draft speech voice without saving settings or caching to disk",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpeechPreviewInput" } } } },
+            "responses": {
+              "200": { "description": "Preview audio clip", "content": { "audio/mpeg": { "schema": { "type": "string", "format": "binary" } }, "audio/wav": { "schema": { "type": "string", "format": "binary" } } } },
+              "default": { "description": "Error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+            },
+          },
+        },
       "/api/speech/cache":
         {
           "get": {
@@ -9970,6 +9981,19 @@
                 "type": "array",
                 "items": { "$ref": "#/components/schemas/SpeechOption" },
               },
+            },
+          },
+          "SpeechPreviewInput": {
+            "type": "object",
+            "required": ["provider", "baseUrl", "model", "voice", "revision"],
+            "properties": {
+              "provider": { "$ref": "#/components/schemas/SpeechConnection/properties/provider" },
+              "baseUrl": { "type": "string" },
+              "model": { "type": "string" },
+              "voice": { "type": "string" },
+              "revision": { "type": "string" },
+              "key": { "type": "string" },
+              "text": { "type": "string", "maxLength": 200 },
             },
           },
           "SpeechCacheEntrySummary": {

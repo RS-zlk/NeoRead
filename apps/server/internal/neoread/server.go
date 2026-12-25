@@ -322,6 +322,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/speech/config", s.putSpeechConfig)
 	mux.HandleFunc("POST /api/speech/models", s.speechModels)
 	mux.HandleFunc("POST /api/speech/voices", s.speechVoices)
+	mux.HandleFunc("POST /api/speech/preview", s.previewSpeech)
 	mux.HandleFunc("POST /api/speech", s.synthesizeSpeech)
 	mux.HandleFunc("GET /api/speech/cache", s.getSpeechCacheSummary)
 	mux.HandleFunc("POST /api/speech/cache/delete", s.deleteSpeechCacheBatch)

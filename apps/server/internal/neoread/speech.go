@@ -543,3 +543,70 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 		reason = "delivery"
 	}
 }
+
+func (s *Server) previewSpeech(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		speechConfig
+		Key  *string `json:"key,omitempty"`
+		Text string  `json:"text,omitempty"`
+	}
+	if !decodeWithLimit(w, r, &input, 1<<20) {
+		return
+	}
+	input.BaseURL = strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
+	input.Model = strings.TrimSpace(input.Model)
+	input.Voice = strings.TrimSpace(input.Voice)
+	if utf8.RuneCountInString(input.Text) > 200 {
+		fail(w, 400, "试听文本过长")
+		return
+	}
+	text := strings.TrimSpace(input.Text)
+	if text == "" {
+		text = "你好，这是朗读试听。"
+	}
+	if !input.valid() {
+		fail(w, 400, "请检查朗读地址、模型和音色。仅本机地址可以使用 HTTP。")
+		return
+	}
+	conn, err := s.loadSpeechConfig()
+	if err != nil {
+		fail(w, 500, "无法读取朗读设置")
+		return
+	}
+	if conn.Revision != input.Revision {
+		failWithCode(w, 409, "朗读设置已更改，请重新打开", "speech_config_conflict")
+		return
+	}
+	saved := conn.profile(input.Provider, input.BaseURL)
+	profile := speechProfile{speechConfig: input.speechConfig}
+	if !profile.setKey(w, input.Key, saved.Key) || !profile.ready(w) {
+		return
+	}
+	started := time.Now()
+	rid := requestID(r.Context())
+	s.diagnosticEvent(slog.LevelInfo, "speech.preview.start", "requestId", rid, "provider", profile.Provider)
+	status, reason := 0, "network"
+	defer func() {
+		level := slog.LevelError
+		if reason == "success" || reason == "canceled" {
+			level = slog.LevelInfo
+		}
+		s.diagnosticEvent(level, "speech.preview.finish", "requestId", rid, "provider", profile.Provider, "upstreamStatus", status, "reasonCode", reason, "durationMs", time.Since(started).Milliseconds())
+	}()
+	res := s.synthesizeWithPriority(r.Context(), speechConnection{speechProfile: profile}, text, speechPriorityHigh)
+	status = res.upstreamStatus
+	reason = res.reason
+	if res.canceled {
+		return
+	}
+	if res.httpStatus != 0 {
+		fail(w, res.httpStatus, res.message)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", res.mediaType)
+	reason = "success"
+	if _, err := w.Write(res.audio); err != nil {
+		reason = "delivery"
+	}
+}
