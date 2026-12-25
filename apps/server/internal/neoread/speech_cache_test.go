@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -217,16 +218,23 @@ func TestSpeechCacheKeyTracksSynthesisSettingsOnly(t *testing.T) {
 		t.Fatal("voice note invalidated the cache")
 	}
 
-	for label, change := range map[string]func(*speechConfig){
-		"voice": func(c *speechConfig) { c.Voice = "voice-b" },
-		"model": func(c *speechConfig) { c.Model = "model-b" },
-	} {
-		change(&cfg)
-		cfg = saveSpeech(t, s, cfg, nil)
-		got := speechCacheCall(t, s, cfg, d.ID, "same text")
-		if got.Code != 200 || got.Header().Get("X-NeoRead-Speech-Cache") != "miss" {
-			t.Fatalf("%s change did not miss: %d %s", label, got.Code, got.Header().Get("X-NeoRead-Speech-Cache"))
-		}
+	// Switching only the model (same provider, baseUrl, voice) changes the
+	// canonical key for new writes while reusing already-cached sentences.
+	prevKey := speechCacheKey(cfg, "same text")
+	cfg.Model = "model-b"
+	cfg = saveSpeech(t, s, cfg, nil)
+	if speechCacheKey(cfg, "same text") == prevKey {
+		t.Fatal("model change did not change canonical speechCacheKey")
+	}
+	if got := speechCacheCall(t, s, cfg, d.ID, "same text"); got.Code != 200 || got.Header().Get("X-NeoRead-Speech-Cache") != "hit" {
+		t.Fatalf("model change did not reuse sibling-model cache: %d %s", got.Code, got.Header().Get("X-NeoRead-Speech-Cache"))
+	}
+
+	// Switching voice or service must miss cache.
+	cfg.Voice = "voice-b"
+	cfg = saveSpeech(t, s, cfg, nil)
+	if got := speechCacheCall(t, s, cfg, d.ID, "same text"); got.Code != 200 || got.Header().Get("X-NeoRead-Speech-Cache") != "miss" {
+		t.Fatalf("voice change did not miss: %d %s", got.Code, got.Header().Get("X-NeoRead-Speech-Cache"))
 	}
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -239,8 +247,8 @@ func TestSpeechCacheKeyTracksSynthesisSettingsOnly(t *testing.T) {
 	if got := speechCacheCall(t, s, cfg, d.ID, "same text"); got.Code != 200 || got.Header().Get("X-NeoRead-Speech-Cache") != "miss" {
 		t.Fatalf("service change did not miss: %d", got.Code)
 	}
-	if calls.Load() != 4 {
-		t.Fatalf("expected one synthesis per changed audio profile, got %d", calls.Load())
+	if calls.Load() != 3 {
+		t.Fatalf("expected 3 upstream syntheses (initial, voice change, service change), got %d", calls.Load())
 	}
 
 	encoded, _ := json.Marshal([]string{"v1", cfg.Provider, strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"), cfg.Model, cfg.Voice, "same text"})
@@ -2401,5 +2409,223 @@ func TestSpeechPreferredSourcePlaybackAndSummary(t *testing.T) {
 	play("shared", "D", true)
 	if w := speechCacheCall(t, s, cfg, "", "shared"); w.Code != 200 || w.Body.String() != "ID3-D" || calls.Load() != before+2 {
 		t.Fatal("preview used document cache")
+	}
+}
+
+func TestSpeechPrefetchResumeAcrossModelSwitchAndOfflinePlayback(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	var offline atomic.Bool
+	var upstreamModels sync.Map
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			t.Errorf("unexpected upstream call while offline: %s", r.URL.Path)
+			w.WriteHeader(500)
+			return
+		}
+		calls.Add(1)
+		model := r.Header.Get("model")
+		var payload struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if model == "s3-pro" {
+			w.WriteHeader(402)
+			return
+		}
+		upstreamModels.Store(payload.Text, model)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-" + model + "-" + payload.Text))
+	}))
+	defer upstream.Close()
+
+	fishKey := "fish-test-key"
+	cfg := saveSpeech(t, s, speechConfig{
+		Provider: "fish",
+		BaseURL:  upstream.URL,
+		Model:    "s3-pro",
+		Voice:    "voice-test",
+	}, &fishKey)
+
+	texts := []string{"第一句。", "第二句。", "第三句。", "第四句。"}
+	// Simulate legacy partial cache written by s3-pro WITHOUT manifest.json.
+	for _, text := range texts[:2] {
+		key := speechCacheKey(cfg, text)
+		if err := s.writeSpeechCache(t.Context(), d.ID, key, 0, []byte("ID3-s3-pro-"+text), "audio/mpeg"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify 402 maps to a clear balance error rather than config error.
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", texts); w.Code != 200 {
+		t.Fatalf("start s3-pro prefetch: %d %s", w.Code, w.Body.String())
+	}
+	failed := waitSpeechPrefetch(t, s, d.ID, "failed")
+	if !strings.Contains(failed.Error, "余额不足") {
+		t.Fatalf("expected 402 balance error, got %+v", failed)
+	}
+
+	// Switch only the model from s3-pro -> s3-pro-free (same provider/baseUrl/voice).
+	cfg.Model = "s3-pro-free"
+	cfg = saveSpeech(t, s, cfg, nil)
+
+	// Check must recognize the 2 already-cached s3-pro sentences.
+	checkRes := request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/cache/check", speechCacheCheckBody(t, cfg.Revision, texts))
+	if checkRes.Code != 200 {
+		t.Fatalf("check cache after model switch: %d %s", checkRes.Code, checkRes.Body.String())
+	}
+	var checked struct {
+		Total   int `json:"total"`
+		Cached  int `json:"cached"`
+		Missing int `json:"missing"`
+	}
+	if json.Unmarshal(checkRes.Body.Bytes(), &checked) != nil || checked.Total != 4 || checked.Cached != 2 || checked.Missing != 2 {
+		t.Fatalf("expected 2/4 cached after model switch, got %+v", checked)
+	}
+
+	// Resume prefetch: must skip first 2 sentences and synthesize only the remaining 2.
+	calls.Store(0)
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", texts); w.Code != 200 {
+		t.Fatalf("resume prefetch with s3-pro-free: %d %s", w.Code, w.Body.String())
+	}
+	done := waitSpeechPrefetch(t, s, d.ID, "completed")
+	if done.Cached != 2 || done.Synthesized != 2 || done.Completed != 4 || calls.Load() != 2 {
+		t.Fatalf("expected 2 reused + 2 synthesized, got status=%+v calls=%d", done, calls.Load())
+	}
+	if _, calledFirst := upstreamModels.Load(texts[0]); calledFirst {
+		t.Fatal("re-synthesized already cached first sentence")
+	}
+
+	// Library summary must report complete & verified for active config.
+	sumRes := request(t, s, http.MethodGet, "/api/speech/cache", nil)
+	var sum speechCacheLibrarySummary
+	if sumRes.Code != 200 || json.Unmarshal(sumRes.Body.Bytes(), &sum) != nil || len(sum.Documents) != 1 {
+		t.Fatalf("summary: %d %s", sumRes.Code, sumRes.Body.String())
+	}
+	docSum := sum.Documents[0]
+	if !docSum.ReadyForActiveConfig || !docSum.ReadyAnyConfig || docSum.CacheFiles != 4 || len(docSum.Entries) != 1 || !docSum.Entries[0].Verified || docSum.Entries[0].PresentFiles != 4 {
+		t.Fatalf("unexpected summary after model-resume prefetch: %+v", docSum)
+	}
+
+	// Go offline: all 4 sentences must play with 0 upstream calls using s3-pro-free.
+	offline.Store(true)
+	for i, text := range texts {
+		w := speechCacheCall(t, s, cfg, d.ID, text)
+		wantPrefix := "ID3-s3-pro-"
+		if i >= 2 {
+			wantPrefix = "ID3-s3-pro-free-"
+		}
+		if w.Code != 200 || w.Header().Get("X-NeoRead-Speech-Cache") != "hit" || w.Body.String() != wantPrefix+text {
+			t.Fatalf("offline playback sentence %d failed: %d hit=%s body=%q", i, w.Code, w.Header().Get("X-NeoRead-Speech-Cache"), w.Body.String())
+		}
+	}
+
+	// Switch global provider to another provider (openai) while still offline:
+	// cross-source playback must ALSO find all 4 sentences (including reused s3-pro ones).
+	otherCfg := saveSpeech(t, s, speechConfig{
+		Provider: "openai",
+		BaseURL:  "http://127.0.0.1:8000/v1",
+		Model:    "qwen3-tts-0.6b",
+		Voice:    "Vivian",
+		Revision: cfg.Revision,
+	}, nil)
+	for i, text := range texts {
+		w := speechCacheCall(t, s, otherCfg, d.ID, text)
+		if w.Code != 200 || w.Header().Get("X-NeoRead-Speech-Cache") != "hit" {
+			t.Fatalf("cross-provider offline playback sentence %d failed: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+
+	// Scoped delete of the s3-pro-free manifest entry must delete ALL 4 files (including reused s3-pro files).
+	delBody := fmt.Sprintf(`{"targets":[{"documentId":%q,"configKey":%q,"scope":"translation"}]}`, d.ID, speechConfigKey(cfg))
+	delRes := request(t, s, http.MethodPost, "/api/speech/cache/delete", strings.NewReader(delBody))
+	var delOut speechCacheBatchDeleteResult
+	if delRes.Code != 200 || json.Unmarshal(delRes.Body.Bytes(), &delOut) != nil || len(delOut.Failed) != 0 || delOut.RemovedFiles != 4 {
+		t.Fatalf("scoped delete did not remove all 4 files cleanly: %d %s", delRes.Code, delRes.Body.String())
+	}
+	if _, err := s.speechCacheDirectory(d.ID, false); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty speech cache directory to be removed, err=%v", err)
+	}
+}
+
+func TestSpeechPrefetchResumeCustomModelAndVoiceIsolation(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+	var failThird atomic.Bool
+	failThird.Store(true)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model string `json:"model"`
+			Input string `json:"input"`
+			Voice string `json:"voice"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if failThird.Load() && payload.Input == "句三。" {
+			w.WriteHeader(500)
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-" + payload.Model + "-" + payload.Voice + "-" + payload.Input))
+	}))
+	defer upstream.Close()
+
+	// Custom non-preset model fails partway through (no completed manifest entry yet).
+	cfg := speechCacheConfig(t, s, upstream.URL+"/v1", "qwen3-tts-0.6b", "Vivian", nil)
+	texts := []string{"句一。", "句二。", "句三。"}
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", texts); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, d.ID, "failed")
+
+	// Switch to custom upgraded model (same provider, baseUrl, voice).
+	failThird.Store(false)
+	cfg.Model = "qwen3-tts-1.7b"
+	cfg = saveSpeech(t, s, cfg, nil)
+
+	checkRes := request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/cache/check", speechCacheCheckBody(t, cfg.Revision, texts))
+	var checked struct {
+		Cached  int `json:"cached"`
+		Missing int `json:"missing"`
+	}
+	if checkRes.Code != 200 || json.Unmarshal(checkRes.Body.Bytes(), &checked) != nil || checked.Cached == 0 || checked.Cached+checked.Missing != 3 {
+		t.Fatalf("expected custom model to reuse prior partial sentences, got %+v", checked)
+	}
+	wantMissing := checked.Missing
+	callsBefore := calls.Load()
+	if w := speechCacheStartPrefetch(t, s, d, cfg, "translation", texts); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	done := waitSpeechPrefetch(t, s, d.ID, "completed")
+	if done.Cached != checked.Cached || done.Synthesized != wantMissing || calls.Load()-callsBefore != int32(wantMissing) {
+		t.Fatalf("custom model resume mismatch: status=%+v deltaCalls=%d", done, calls.Load()-callsBefore)
+	}
+
+	// Switching VOICE must NOT reuse Vivian's cache during check.
+	cfg.Voice = "Ryan"
+	cfg = saveSpeech(t, s, cfg, nil)
+	voiceCheck := request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/cache/check", speechCacheCheckBody(t, cfg.Revision, texts))
+	var vc struct {
+		Cached  int `json:"cached"`
+		Missing int `json:"missing"`
+	}
+	if voiceCheck.Code != 200 || json.Unmarshal(voiceCheck.Body.Bytes(), &vc) != nil || vc.Cached != 0 || vc.Missing != 3 {
+		t.Fatalf("voice change leaked prior voice cache: %+v", vc)
+	}
+
+	// bypassCache on Vivian with qwen3-tts-1.7b must bypass the reused 0.6b audio and write fresh 1.7b audio.
+	cfg.Voice = "Vivian"
+	cfg = saveSpeech(t, s, cfg, nil)
+	bypassBody := fmt.Sprintf(`{"documentId":%q,"revision":%q,"text":%q,"bypassCache":true}`, d.ID, cfg.Revision, "句一。")
+	bypassRes := request(t, s, http.MethodPost, "/api/speech", strings.NewReader(bypassBody))
+	if bypassRes.Code != 200 || bypassRes.Header().Get("X-NeoRead-Speech-Cache") != "miss" || bypassRes.Body.String() != "ID3-qwen3-tts-1.7b-Vivian-句一。" {
+		t.Fatalf("bypassCache did not overwrite with current model: %d hit=%s body=%q", bypassRes.Code, bypassRes.Header().Get("X-NeoRead-Speech-Cache"), bypassRes.Body.String())
+	}
+	// Subsequent read prefers the freshly synthesized 1.7b audio.
+	freshRes := speechCacheCall(t, s, cfg, d.ID, "句一。")
+	if freshRes.Code != 200 || freshRes.Header().Get("X-NeoRead-Speech-Cache") != "hit" || freshRes.Body.String() != "ID3-qwen3-tts-1.7b-Vivian-句一。" {
+		t.Fatalf("exact current model audio not preferred: %d %q", freshRes.Code, freshRes.Body.String())
 	}
 }

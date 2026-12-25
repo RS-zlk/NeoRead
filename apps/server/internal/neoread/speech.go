@@ -392,6 +392,8 @@ func (conn speechConnection) synthesize(parent context.Context, text string) spe
 			switch upstreamStatus {
 			case 401, 403:
 				return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "upstream_status", message: "朗读服务拒绝访问，请检查 API Key 和模型权限"}
+			case 402:
+				return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "upstream_status", message: "朗读服务余额不足，请检查账户额度或切换模型"}
 			case 429:
 				return speechSynthResult{httpStatus: 429, upstreamStatus: upstreamStatus, reason: "upstream_status", message: "朗读服务限流或额度不足"}
 			default:

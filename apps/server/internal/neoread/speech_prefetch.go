@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +75,7 @@ type speechPrefetchJob struct {
 	completeDocument bool
 	startGen         uint64
 	keys             []string
+	reusedModels     []string
 	provider         string
 	model            string
 	voice            string
@@ -279,10 +281,11 @@ func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	candidateModels := s.speechDocCandidateModels(docID, conn.speechConfig)
+	presentKeys, hasDir := s.speechAudioKeySet(docID)
 	cached := 0
 	missingChars := 0
-	corruptSameSize := 0
-	var corruptSameSizeBytes int64
+	corruptSeen := make(map[string]int64)
 	for _, text := range texts {
 		if ctx.Err() != nil {
 			if r.Context().Err() == nil {
@@ -290,24 +293,41 @@ func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		key := speechCacheKey(conn.speechConfig, text)
-		state, size := s.inspectSpeechCacheEntry(ctx, docID, key)
-		if ctx.Err() != nil {
-			if r.Context().Err() == nil {
-				failWithCode(w, 409, "文档不可用", "document_unavailable")
+		hit := false
+		if hasDir {
+			for _, model := range candidateModels {
+				cand := conn.speechConfig
+				cand.Model = model
+				key := speechCacheKey(cand, text)
+				if _, exists := presentKeys[key]; !exists {
+					continue
+				}
+				state, size := s.inspectSpeechCacheEntry(ctx, docID, key)
+				if ctx.Err() != nil {
+					if r.Context().Err() == nil {
+						failWithCode(w, 409, "文档不可用", "document_unavailable")
+					}
+					return
+				}
+				if state == speechCacheHit {
+					hit = true
+					break
+				}
+				if state == speechCacheCorruptSameSize {
+					corruptSeen[key] = size
+				}
 			}
-			return
 		}
-		switch state {
-		case speechCacheHit:
+		if hit {
 			cached++
-		case speechCacheCorruptSameSize:
-			corruptSameSize++
-			corruptSameSizeBytes += size
-			missingChars += utf8.RuneCountInString(text)
-		default:
+		} else {
 			missingChars += utf8.RuneCountInString(text)
 		}
+	}
+	corruptSameSize := len(corruptSeen)
+	var corruptSameSizeBytes int64
+	for _, size := range corruptSeen {
+		corruptSameSizeBytes += size
 	}
 	stats, ok := s.speechCacheStatsCtx(ctx, docID)
 	if !ok {
@@ -485,6 +505,7 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 		close(job.done)
 	}()
 
+	candidateModels := s.speechDocCandidateModels(job.documentID, conn.speechConfig)
 	workers := 2
 	if conn.local() {
 		workers = 1
@@ -492,15 +513,28 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 	if len(texts) < workers {
 		workers = len(texts)
 	}
-	queue := make(chan string, len(texts))
-	for _, text := range texts {
-		queue <- text
+	type speechPrefetchItem struct {
+		index int
+		text  string
+	}
+	queue := make(chan speechPrefetchItem, len(texts))
+	for i, text := range texts {
+		queue <- speechPrefetchItem{index: i, text: text}
 	}
 	close(queue)
 
 	var wg sync.WaitGroup
 	var failReason string
 	var failUpstreamStatus int
+	recordReusedModelUnlocked := func(model string) {
+		model = strings.TrimSpace(model)
+		if model == "" || model == conn.Model {
+			return
+		}
+		if !slices.Contains(job.reusedModels, model) {
+			job.reusedModels = append(job.reusedModels, model)
+		}
+	}
 	recordFatal := func(kind, reason, message string, upstreamStatus int) {
 		s.speechCache.mu.Lock()
 		first := job.cancelKind == ""
@@ -521,13 +555,14 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for text := range queue {
+			for item := range queue {
 				if ctx.Err() != nil {
 					return
 				}
-				key := speechCacheKey(conn.speechConfig, text)
-				if s.hasSpeechCache(job.documentID, key) {
+				if resolvedKey, resolvedModel, ok := s.findSpeechCacheKey(job.documentID, conn.speechConfig, item.text, candidateModels); ok {
 					s.speechCache.mu.Lock()
+					job.keys[item.index] = resolvedKey
+					recordReusedModelUnlocked(resolvedModel)
 					job.cached++
 					job.completed++
 					s.speechCache.mu.Unlock()
@@ -542,7 +577,7 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 				if ctx.Err() != nil {
 					return
 				}
-				res, cached, writeErr := s.synthesizeCachedSpeech(ctx, job.documentID, conn, text, false, speechPriorityLow)
+				res, cached, usedKey, usedModel, writeErr := s.synthesizeCachedSpeechResolved(ctx, job.documentID, conn, item.text, false, speechPriorityLow)
 				if res.canceled {
 					if ctx.Err() != nil || errors.Is(writeErr, errSpeechCacheClearing) || errors.Is(writeErr, errSpeechDocumentUnavailable) {
 						return
@@ -571,6 +606,10 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 					return
 				}
 				s.speechCache.mu.Lock()
+				if usedKey != "" {
+					job.keys[item.index] = usedKey
+				}
+				recordReusedModelUnlocked(usedModel)
 				if cached {
 					job.cached++
 				} else {
@@ -895,6 +934,7 @@ func (s *Server) clearSpeechCacheForDocument(ctx context.Context, docID string) 
 		}
 		s.speechCache.cacheGen[docID]++
 		delete(s.speechCache.lastTouched, docID)
+		delete(s.speechCache.recordedModels, docID)
 		if s.speechCache.jobs[docID] == job {
 			delete(s.speechCache.jobs, docID)
 		}

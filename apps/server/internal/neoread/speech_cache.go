@@ -151,6 +151,7 @@ type speechCacheManifest struct {
 	PreferredConfigKey string                              `json:"preferredConfigKey,omitempty"`
 	Version            int                                 `json:"version"`
 	LastPlayedAt       string                              `json:"lastPlayedAt,omitempty"`
+	Models             []string                            `json:"models,omitempty"`
 	Entries            map[string]speechCacheManifestEntry `json:"entries"`
 }
 
@@ -286,15 +287,16 @@ type speechDocumentLocks struct {
 }
 
 type speechCacheState struct {
-	mu          sync.Mutex
-	flights     map[string]*speechFlight
-	active      map[string]map[*speechFlight]struct{}
-	cacheGen    map[string]uint64
-	docLocks    map[string]*speechDocumentLocks
-	jobs        map[string]*speechPrefetchJob
-	clearing    map[string]chan struct{}
-	pools       map[string]*speechServicePool
-	lastTouched map[string]time.Time
+	mu             sync.Mutex
+	flights        map[string]*speechFlight
+	active         map[string]map[*speechFlight]struct{}
+	cacheGen       map[string]uint64
+	docLocks       map[string]*speechDocumentLocks
+	jobs           map[string]*speechPrefetchJob
+	clearing       map[string]chan struct{}
+	pools          map[string]*speechServicePool
+	lastTouched    map[string]time.Time
+	recordedModels map[string]map[string]bool
 }
 
 func (s *Server) speechPoolFor(cfg speechConfig) *speechServicePool {
@@ -374,6 +376,154 @@ func speechCacheKey(cfg speechConfig, text string) string {
 	payload, _ := json.Marshal([]string{"v1", cfg.Provider, base, cfg.Model, cfg.Voice, strings.TrimSpace(text)})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
+}
+
+func speechPresetModels(provider string) []string {
+	switch provider {
+	case "fish":
+		return []string{"s3-pro", "s3-pro-free", "drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s1"}
+	case "openai":
+		return []string{"gpt-4o-mini-tts", "tts-1", "tts-1-hd"}
+	case "elevenlabs":
+		return []string{"eleven_multilingual_v2", "eleven_v3", "eleven_flash_v2_5", "eleven_turbo_v2_5"}
+	case "kokoro":
+		return []string{"kokoro"}
+	default:
+		return nil
+	}
+}
+
+func mergeObservedSpeechModels(existing []string, additions ...string) []string {
+	const maxObservedModels = 64
+	out := make([]string, 0, min(len(existing)+len(additions), maxObservedModels))
+	seen := make(map[string]bool)
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] || len(out) >= maxObservedModels {
+			return
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	for _, m := range additions {
+		add(m)
+	}
+	for _, m := range existing {
+		add(m)
+	}
+	return out
+}
+
+// speechCandidateModels returns ordered model names to check when reusing cached
+// sentences for the same (provider, baseUrl, voice): current model first, then
+// paired free/paid counterpart, document-observed models, and provider presets.
+func speechCandidateModels(cfg speechConfig, manifest speechCacheManifest, hasManifest bool) []string {
+	models := make([]string, 0, 8)
+	seen := make(map[string]bool)
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" && len(models) > 0 {
+			return
+		}
+		if seen[m] {
+			return
+		}
+		seen[m] = true
+		models = append(models, m)
+	}
+	add(cfg.Model)
+	if strings.TrimSpace(cfg.Model) == "" {
+		return models
+	}
+	if trimmed, ok := strings.CutSuffix(cfg.Model, "-free"); ok && trimmed != "" {
+		add(trimmed)
+	} else {
+		add(cfg.Model + "-free")
+	}
+	if hasManifest {
+		base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+		var matchingEntries []speechCacheManifestEntry
+		for _, entry := range manifest.Entries {
+			if entry.Provider == cfg.Provider && strings.TrimRight(strings.TrimSpace(entry.BaseURL), "/") == base && entry.Voice == cfg.Voice {
+				matchingEntries = append(matchingEntries, entry)
+			}
+		}
+		sort.Slice(matchingEntries, func(i, j int) bool {
+			a, _ := parseSpeechTimestamp(matchingEntries[i].CompletedAt)
+			b, _ := parseSpeechTimestamp(matchingEntries[j].CompletedAt)
+			if !a.Equal(b) {
+				return a.After(b)
+			}
+			return matchingEntries[i].Model < matchingEntries[j].Model
+		})
+		for _, entry := range matchingEntries {
+			add(entry.Model)
+		}
+		for _, m := range manifest.Models {
+			add(m)
+		}
+	}
+	for _, m := range speechPresetModels(cfg.Provider) {
+		add(m)
+	}
+	return models
+}
+
+func (s *Server) speechDocCandidateModels(docID string, cfg speechConfig) []string {
+	dir, err := s.speechCacheDirectory(docID, false)
+	if err != nil {
+		return speechCandidateModels(cfg, speechCacheManifest{}, false)
+	}
+	manifest, ok := readSpeechManifestFromDir(dir)
+	return speechCandidateModels(cfg, manifest, ok)
+}
+
+func (s *Server) speechAudioKeySet(docID string) (map[string]struct{}, bool) {
+	dir, err := s.speechCacheDirectory(docID, false)
+	if err != nil {
+		return nil, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, false
+	}
+	keys := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".tmp-") || name == speechManifestFile {
+			continue
+		}
+		ext := filepath.Ext(name)
+		if _, isAudio := speechExtensionMediaType(ext); !isAudio {
+			continue
+		}
+		keys[strings.TrimSuffix(name, ext)] = struct{}{}
+	}
+	return keys, true
+}
+
+func (s *Server) findSpeechCacheKey(docID string, cfg speechConfig, text string, models []string) (string, string, bool) {
+	for _, model := range models {
+		cand := cfg
+		cand.Model = model
+		key := speechCacheKey(cand, text)
+		if s.hasSpeechCache(docID, key) {
+			return key, model, true
+		}
+	}
+	return "", "", false
+}
+
+func (s *Server) readSpeechCacheForConfig(docID string, cfg speechConfig, text string) (string, string, []byte, string, bool) {
+	for _, model := range s.speechDocCandidateModels(docID, cfg) {
+		cand := cfg
+		cand.Model = model
+		key := speechCacheKey(cand, text)
+		if data, mediaType, ok := s.readSpeechCache(docID, key); ok {
+			return key, model, data, mediaType, true
+		}
+	}
+	return "", "", nil, "", false
 }
 
 func speechMediaExtension(mediaType string) string {
@@ -835,6 +985,10 @@ func (s *Server) recordSpeechManifestEntry(ctx context.Context, job *speechPrefe
 	if job.completeDocument {
 		manifest.PreferredConfigKey = cfgKey
 	}
+	observed := make([]string, 0, 1+len(job.reusedModels))
+	observed = append(observed, cfg.Model)
+	observed = append(observed, job.reusedModels...)
+	manifest.Models = mergeObservedSpeechModels(manifest.Models, observed...)
 	// Only the atomic rename and terminal transition need to exclude cancellation.
 	return writeSpeechManifestToDir(dir, manifest, func(tmp, path string) error {
 		s.speechCache.mu.Lock()
@@ -851,6 +1005,74 @@ func (s *Server) recordSpeechManifestEntry(ctx context.Context, job *speechPrefe
 		job.state = "completed"
 		return nil
 	})
+}
+
+func (s *Server) recordSpeechObservedModel(ctx context.Context, docID string, gen uint64, model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	s.speechCache.mu.Lock()
+	if s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen || s.speechCache.recordedModels[docID][model] {
+		s.speechCache.mu.Unlock()
+		return
+	}
+	s.speechCache.mu.Unlock()
+
+	docIO := s.speechDocIO(docID)
+	docIO.RLock()
+	defer docIO.RUnlock()
+	docIO.manifest.Lock()
+	defer docIO.manifest.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.speechCache.mu.Lock()
+	blocked := s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen
+	already := s.speechCache.recordedModels[docID][model]
+	s.speechCache.mu.Unlock()
+	if blocked || already {
+		return
+	}
+	dir, err := s.speechCacheDirectory(docID, false)
+	if err != nil {
+		return
+	}
+	manifest, ok := readSpeechManifestFromDir(dir)
+	if !ok {
+		manifest = speechCacheManifest{
+			Version: 1,
+			Entries: make(map[string]speechCacheManifestEntry),
+		}
+	}
+	if !slices.Contains(manifest.Models, model) {
+		manifest.Models = mergeObservedSpeechModels(manifest.Models, model)
+		err := writeSpeechManifestToDir(dir, manifest, func(tmp, path string) error {
+			s.speechCache.mu.Lock()
+			defer s.speechCache.mu.Unlock()
+			if s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen {
+				return errSpeechCacheClearing
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return os.Rename(tmp, path)
+		})
+		if err != nil {
+			return
+		}
+	}
+	s.speechCache.mu.Lock()
+	if s.speechCache.clearing[docID] == nil && s.speechCache.cacheGen[docID] == gen {
+		if s.speechCache.recordedModels == nil {
+			s.speechCache.recordedModels = make(map[string]map[string]bool)
+		}
+		if s.speechCache.recordedModels[docID] == nil {
+			s.speechCache.recordedModels[docID] = make(map[string]bool)
+		}
+		s.speechCache.recordedModels[docID][model] = true
+	}
+	s.speechCache.mu.Unlock()
 }
 
 func (s *Server) touchSpeechLastPlayed(docID string, gen uint64) {
@@ -985,12 +1207,17 @@ func (s *Server) readOtherSpeechSource(docID string, active speechConfig, text s
 		if entry.ConfigKey == current {
 			continue
 		}
-		key := speechCacheKey(entry.config(), text)
-		if !slices.Contains(entry.Keys, key) {
-			continue
-		}
-		if data, kind, ok := s.readSpeechCache(docID, key); ok {
-			return data, kind, true
+		entryCfg := entry.config()
+		for _, model := range speechCandidateModels(entryCfg, manifest, true) {
+			cand := entryCfg
+			cand.Model = model
+			key := speechCacheKey(cand, text)
+			if !slices.Contains(entry.Keys, key) {
+				continue
+			}
+			if data, kind, ok := s.readSpeechCache(docID, key); ok {
+				return data, kind, true
+			}
 		}
 	}
 	return nil, "", false
@@ -1243,6 +1470,7 @@ func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int
 		s.speechCache.cacheGen[docID]++
 		delete(s.speechCache.jobs, docID)
 		delete(s.speechCache.lastTouched, docID)
+		delete(s.speechCache.recordedModels, docID)
 	}
 	dir, err := s.speechCacheDirectory(docID, false)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1372,14 +1600,19 @@ func (s *Server) finishSpeechFlight(key string, flight *speechFlight, result spe
 // cancel and join it before removing cache files. Each caller retains independent
 // cancellation; the last departing waiter cancels the flight immediately.
 func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn speechConnection, text string, bypassCache bool, priority speechPriority) (speechSynthResult, bool, error) {
+	res, cached, _, _, err := s.synthesizeCachedSpeechResolved(ctx, docID, conn, text, bypassCache, priority)
+	return res, cached, err
+}
+
+func (s *Server) synthesizeCachedSpeechResolved(ctx context.Context, docID string, conn speechConnection, text string, bypassCache bool, priority speechPriority) (speechSynthResult, bool, string, string, error) {
 	if !safeSpeechDocumentID(docID) {
-		return speechSynthResult{}, false, errors.New("invalid document id")
+		return speechSynthResult{}, false, "", "", errors.New("invalid document id")
 	}
 	// Pre-register a document task for any flight we may start, before taking
 	// docIO / speechCache.mu, keeping lock order strictly documentMu -> docIO -> mu.
 	flightDocCtx, finishFlightTask, docStatus, _, _ := s.beginSpeechDocumentTask(context.Background(), docID)
 	if docStatus != 0 {
-		return speechSynthResult{reason: "canceled", canceled: true}, false, errSpeechDocumentUnavailable
+		return speechSynthResult{reason: "canceled", canceled: true}, false, "", "", errSpeechDocumentUnavailable
 	}
 	releasePreTask := true
 	defer func() {
@@ -1395,39 +1628,39 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 	if s.speechCache.clearing[docID] != nil {
 		s.speechCache.mu.Unlock()
 		docIO.RUnlock()
-		return speechSynthResult{reason: "canceled", canceled: true}, false, errSpeechCacheClearing
+		return speechSynthResult{reason: "canceled", canceled: true}, false, "", "", errSpeechCacheClearing
 	}
 	gen := s.speechCache.cacheGen[docID]
 	s.speechCache.mu.Unlock()
 	key := speechCacheKey(conn.speechConfig, text)
 	if !bypassCache {
-		if audio, mediaType, ok := s.readSpeechCache(docID, key); ok {
+		if matchedKey, matchedModel, audio, mediaType, ok := s.readSpeechCacheForConfig(docID, conn.speechConfig, text); ok {
 			docIO.RUnlock()
-			return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, nil
+			return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, matchedKey, matchedModel, nil
 		}
 		if priority == speechPriorityHigh {
 			if audio, mediaType, ok := s.readOtherSpeechSource(docID, conn.speechConfig, text); ok {
 				docIO.RUnlock()
-				return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, nil
+				return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, "", "", nil
 			}
 		}
 	}
 	if conn.missingKey() {
 		docIO.RUnlock()
-		return speechSynthResult{httpStatus: 400, reason: "missing_key", message: "请先填写朗读 API Key"}, false, nil
+		return speechSynthResult{httpStatus: 400, reason: "missing_key", message: "请先填写朗读 API Key"}, false, "", "", nil
 	}
 	flightKey := docID + ":" + key
 	s.speechCache.mu.Lock()
 	if s.speechCache.clearing[docID] != nil {
 		s.speechCache.mu.Unlock()
 		docIO.RUnlock()
-		return speechSynthResult{reason: "canceled", canceled: true}, false, errSpeechCacheClearing
+		return speechSynthResult{reason: "canceled", canceled: true}, false, "", "", errSpeechCacheClearing
 	}
 	if !bypassCache {
 		if audio, mediaType, ok := s.readSpeechCache(docID, key); ok {
 			s.speechCache.mu.Unlock()
 			docIO.RUnlock()
-			return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, nil
+			return speechSynthResult{audio: audio, mediaType: mediaType, reason: "success"}, true, key, conn.Model, nil
 		}
 	}
 	if s.speechCache.flights == nil {
@@ -1474,6 +1707,8 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 					if errors.Is(writeErr, context.Canceled) {
 						result = speechSynthResult{upstreamStatus: result.upstreamStatus, reason: "canceled", canceled: true}
 						writeErr = nil
+					} else if writeErr == nil {
+						s.recordSpeechObservedModel(flight.ctx, docID, gen, conn.Model)
 					}
 				}
 			}
@@ -1501,7 +1736,7 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 		}
 		result, writeErr := flight.result, flight.writeErr
 		s.speechCache.mu.Unlock()
-		return result, false, writeErr
+		return result, false, key, conn.Model, writeErr
 	case <-ctx.Done():
 		s.speechCache.mu.Lock()
 		if flight.waiters > 0 {
@@ -1520,8 +1755,8 @@ func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn 
 			<-flight.done
 		}
 		if flightDocCtx.Err() != nil {
-			return speechSynthResult{reason: "canceled", canceled: true}, false, errSpeechDocumentUnavailable
+			return speechSynthResult{reason: "canceled", canceled: true}, false, "", "", errSpeechDocumentUnavailable
 		}
-		return speechSynthResult{reason: "canceled", canceled: true}, false, nil
+		return speechSynthResult{reason: "canceled", canceled: true}, false, "", "", nil
 	}
 }

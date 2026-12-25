@@ -946,3 +946,53 @@ it("keeps ReadAloud and reopened panel consistent across rapid close/reopen with
   });
   expect(trigger.getAttribute("title")).toBe("预下载中（1/5）");
 });
+
+it("hides stale failure error after switching models and offers resume when prior sentences are reused", async () => {
+  vi.mocked(api.speechPrefetchStatus).mockResolvedValue({
+    documentId: "doc-1",
+    state: "failed",
+    scope: "translation",
+    provider: "fish",
+    model: "s3-pro",
+    voice: "voice-1",
+    total: 4,
+    completed: 2,
+    cached: 0,
+    synthesized: 2,
+    failed: 1,
+    totalChars: 20,
+    error: "朗读服务余额不足，请检查账户额度或切换模型",
+    cacheFiles: 2,
+    cacheBytes: 2048,
+  });
+  vi.mocked(api.checkSpeechCache).mockResolvedValue({
+    total: 4,
+    cached: 2,
+    missing: 2,
+    missingChars: 10,
+    cacheFiles: 2,
+    cacheBytes: 2048,
+  });
+
+  await act(async () =>
+    root.render(<SpeechPrefetchPanel documentId="doc-1" config={savedConfig} />),
+  );
+  await act(async () => Promise.resolve());
+  expect(host.textContent).toContain("朗读服务余额不足");
+  expect(findButton("继续预下载")).toBeDefined();
+
+  // Switch model from s3-pro -> s3-pro-free (same provider/voice): stale s3-pro error disappears,
+  // progress remains 2 / 4, and button stays "继续预下载".
+  const switched: SpeechConfig = {
+    ...savedConfig,
+    model: "s3-pro-free",
+    revision: "rev-2",
+  };
+  await act(async () =>
+    root.render(<SpeechPrefetchPanel documentId="doc-1" config={switched} />),
+  );
+  await act(async () => Promise.resolve());
+  expect(host.textContent).not.toContain("朗读服务余额不足");
+  expect(host.textContent).toContain("2 / 4");
+  expect(findButton("继续预下载")).toBeDefined();
+});

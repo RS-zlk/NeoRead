@@ -692,6 +692,13 @@ export function SpeechPrefetchPanel({
       ? Math.min(100, Math.round((cachedInScope / checkedTotal) * 100))
       : 0;
   const runningScope = status?.scope ?? scope;
+  const statusMatchesSelection =
+    !status ||
+    !selectedProfile ||
+    ((!status.provider || status.provider === selectedProfile.provider) &&
+      (!status.model || status.model === selectedProfile.model) &&
+      (!status.voice || status.voice === selectedProfile.voice) &&
+      (!status.scope || status.scope === scope));
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5 text-xs">
@@ -940,12 +947,12 @@ export function SpeechPrefetchPanel({
                   : t("未获取文档总页数，本次仅覆盖已解析页面；在阅读器中预下载可包含全部页面原文。")}
               </p>
             )}
-          {status?.state === "failed" && status.error && (
+          {statusMatchesSelection && status?.state === "failed" && status.error && (
             <p role="alert" className="text-destructive">
               {status.error}
             </p>
           )}
-          {status?.state === "canceled" && (
+          {statusMatchesSelection && status?.state === "canceled" && (
             <p className="text-muted-foreground">
               {t("上次预下载已取消，已完成的句子已保留。")}
             </p>
