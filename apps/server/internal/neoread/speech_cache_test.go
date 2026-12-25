@@ -2629,3 +2629,156 @@ func TestSpeechPrefetchResumeCustomModelAndVoiceIsolation(t *testing.T) {
 		t.Fatalf("exact current model audio not preferred: %d %q", freshRes.Code, freshRes.Body.String())
 	}
 }
+
+func TestSpeechPlaybackAndStatusFollowDocumentSourceDuringAndAfterPrefetch(t *testing.T) {
+	s := testServer(t)
+	d := speechCacheDoc(t, s)
+
+	var fishCalls atomic.Int32
+	fishServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fishCalls.Add(1)
+		w.WriteHeader(402)
+	}))
+	defer fishServer.Close()
+
+	var qwenCalls atomic.Int32
+	s1Done := make(chan struct{})
+	s2Entered := make(chan struct{})
+	releaseS2 := make(chan struct{})
+	var s1Once, s2Once, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseS2) }) }
+	defer release()
+	var holdS2 atomic.Bool
+	holdS2.Store(true)
+
+	qwenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if payload.Input == "s2" && holdS2.Load() {
+			s2Once.Do(func() { close(s2Entered) })
+			select {
+			case <-releaseS2:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		qwenCalls.Add(1)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-qwen-" + payload.Input))
+		if payload.Input == "s1" {
+			s1Once.Do(func() { close(s1Done) })
+		}
+	}))
+	defer qwenServer.Close()
+
+	// Save Qwen (openai) first, then switch global active provider to Fish (which returns 402).
+	qwenCfg := saveSpeech(t, s, speechConfig{
+		Provider: "openai",
+		BaseURL:  qwenServer.URL + "/v1",
+		Model:    "qwen3-tts-0.6b",
+		Voice:    "Vivian",
+	}, nil)
+	fishKey := "fish-key"
+	fishCfg := saveSpeech(t, s, speechConfig{
+		Provider: "fish",
+		BaseURL:  fishServer.URL,
+		Model:    "s3-pro",
+		Voice:    "voice-fish",
+		Revision: qwenCfg.Revision,
+	}, &fishKey)
+
+	// Start prefetch on d explicitly using Qwen ("openai") while global active is Fish.
+	startBody, _ := json.Marshal(map[string]any{
+		"revision": fishCfg.Revision,
+		"provider": "openai",
+		"scope":    "translation",
+		"texts":    []string{"s1", "s2"},
+	})
+	if w := request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/prefetch", bytes.NewReader(startBody)); w.Code != 200 {
+		t.Fatalf("start qwen prefetch: %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-s1Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for s1")
+	}
+	select {
+	case <-s2Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for s2 to enter")
+	}
+	// Wait until s1 is written to disk.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.hasSpeechCache(d.ID, speechCacheKey(qwenCfg, "s1")) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 1. Mid-download: playing already-cached s1 must hit Qwen disk cache (0 Fish calls, 0 new Qwen calls).
+	qwenBefore := qwenCalls.Load()
+	w1 := speechCacheCall(t, s, fishCfg, d.ID, "s1")
+	if w1.Code != 200 || w1.Header().Get("X-NeoRead-Speech-Cache") != "hit" || w1.Body.String() != "ID3-qwen-s1" || qwenCalls.Load() != qwenBefore || fishCalls.Load() != 0 {
+		t.Fatalf("mid-download cached playback failed: code=%d hit=%s body=%q qwenDelta=%d fishCalls=%d",
+			w1.Code, w1.Header().Get("X-NeoRead-Speech-Cache"), w1.Body.String(), qwenCalls.Load()-qwenBefore, fishCalls.Load())
+	}
+
+	// 2. Mid-download: playing uncached s3 must synthesize via running Qwen source (0 Fish calls).
+	w3 := speechCacheCall(t, s, fishCfg, d.ID, "s3")
+	if w3.Code != 200 || w3.Header().Get("X-NeoRead-Speech-Cache") != "miss" || w3.Body.String() != "ID3-qwen-s3" || fishCalls.Load() != 0 {
+		t.Fatalf("mid-download uncached playback did not use running Qwen source: code=%d body=%q fishCalls=%d", w3.Code, w3.Body.String(), fishCalls.Load())
+	}
+
+	// Cancel running prefetch so only partial cache exists (no completed manifest entries).
+	if w := request(t, s, http.MethodDelete, "/api/documents/"+d.ID+"/speech/prefetch", nil); w.Code != 200 {
+		t.Fatalf("cancel prefetch: %d %s", w.Code, w.Body.String())
+	}
+
+	// Simulate app restart by clearing in-memory jobs.
+	s.speechCache.mu.Lock()
+	delete(s.speechCache.jobs, d.ID)
+	s.speechCache.mu.Unlock()
+
+	// 3. Idle status after partial download must report Qwen (not global Fish).
+	stRes := request(t, s, http.MethodGet, "/api/documents/"+d.ID+"/speech/prefetch", nil)
+	var st speechPrefetchStatus
+	if stRes.Code != 200 || json.Unmarshal(stRes.Body.Bytes(), &st) != nil || st.State != "idle" || st.Provider != "openai" || st.Model != "qwen3-tts-0.6b" || st.Voice != "Vivian" || st.CacheFiles < 2 {
+		t.Fatalf("idle partial status did not surface document source: %d %+v", stRes.Code, st)
+	}
+
+	// 4. Playing cached s1 and uncached s4 after partial download must still use Qwen (0 Fish calls).
+	qwenBefore = qwenCalls.Load()
+	w1After := speechCacheCall(t, s, fishCfg, d.ID, "s1")
+	if w1After.Code != 200 || w1After.Header().Get("X-NeoRead-Speech-Cache") != "hit" || w1After.Body.String() != "ID3-qwen-s1" || qwenCalls.Load() != qwenBefore || fishCalls.Load() != 0 {
+		t.Fatalf("post-partial cached playback failed: code=%d hit=%s body=%q fishCalls=%d", w1After.Code, w1After.Header().Get("X-NeoRead-Speech-Cache"), w1After.Body.String(), fishCalls.Load())
+	}
+	w4 := speechCacheCall(t, s, fishCfg, d.ID, "s4")
+	if w4.Code != 200 || w4.Body.String() != "ID3-qwen-s4" || fishCalls.Load() != 0 {
+		t.Fatalf("post-partial uncached playback did not follow document source: code=%d body=%q fishCalls=%d", w4.Code, w4.Body.String(), fishCalls.Load())
+	}
+
+	// 5. Complete full Qwen prefetch, clear jobs, and verify idle status & offline playback.
+	holdS2.Store(false)
+	release()
+	if w := request(t, s, http.MethodPost, "/api/documents/"+d.ID+"/speech/prefetch", bytes.NewReader(startBody)); w.Code != 200 {
+		t.Fatalf("complete qwen prefetch: %d %s", w.Code, w.Body.String())
+	}
+	waitSpeechPrefetch(t, s, d.ID, "completed")
+	s.speechCache.mu.Lock()
+	delete(s.speechCache.jobs, d.ID)
+	s.speechCache.mu.Unlock()
+
+	stDoneRes := request(t, s, http.MethodGet, "/api/documents/"+d.ID+"/speech/prefetch", nil)
+	var stDone speechPrefetchStatus
+	if stDoneRes.Code != 200 || json.Unmarshal(stDoneRes.Body.Bytes(), &stDone) != nil || stDone.State != "idle" || stDone.Provider != "openai" || stDone.Scope != "translation" {
+		t.Fatalf("idle completed status did not surface Qwen source: %d %+v", stDoneRes.Code, stDone)
+	}
+	qwenBefore = qwenCalls.Load()
+	w2 := speechCacheCall(t, s, fishCfg, d.ID, "s2")
+	if w2.Code != 200 || w2.Header().Get("X-NeoRead-Speech-Cache") != "hit" || w2.Body.String() != "ID3-qwen-s2" || qwenCalls.Load() != qwenBefore || fishCalls.Load() != 0 {
+		t.Fatalf("completed playback failed: code=%d hit=%s body=%q fishCalls=%d", w2.Code, w2.Header().Get("X-NeoRead-Speech-Cache"), w2.Body.String(), fishCalls.Load())
+	}
+}

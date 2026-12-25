@@ -114,7 +114,7 @@ export function SpeechPrefetchPanel({
   config?: SpeechConfig;
   syncedStatus?: SpeechPrefetchStatus;
   syncedStatusSeq?: number;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (provider?: Provider) => void;
   onConfigConflict?: () => void;
   onStatusChange?: (status: SpeechPrefetchStatus) => void;
   onMutationStart?: (documentId: string) => void;
@@ -141,14 +141,30 @@ export function SpeechPrefetchPanel({
   const [actionError, setActionError] = useState("");
   const [refreshTick, setRefreshTick] = useState(0);
   const [chosenProvider, setChosenProvider] = useState<Provider | undefined>();
+  useEffect(() => {
+    setChosenProvider(undefined);
+  }, [documentId]);
 
   const activeConfig = externalConfig ?? loadedConfig;
   const savedProfiles: SavedSpeechProfile[] = activeConfig
     ? configuredSpeechProfiles(activeConfig)
     : [];
+  const statusForDoc =
+    status?.documentId === documentId
+      ? status
+      : syncedStatus?.documentId === documentId
+        ? syncedStatus
+        : undefined;
+  const documentProvider =
+    statusForDoc?.provider &&
+    (statusForDoc.state === "running" || (statusForDoc.cacheFiles ?? 0) > 0) &&
+    statusForDoc.provider in providers
+      ? (statusForDoc.provider as Provider)
+      : undefined;
+  const effectiveProvider = chosenProvider ?? documentProvider;
   const selectedProfile =
-    (chosenProvider &&
-      savedProfiles.find((item) => item.provider === chosenProvider)) ||
+    (effectiveProvider &&
+      savedProfiles.find((item) => item.provider === effectiveProvider)) ||
     savedProfiles[0];
   const selectedProvider = selectedProfile?.provider;
   const providerOverride =
@@ -625,8 +641,9 @@ export function SpeechPrefetchPanel({
   if (editingSettings && allowInlineSettings) {
     return (
       <SpeechSettings
-        key={activeConfig.revision || "init"}
+        key={`${activeConfig.revision || "init"}:${selectedProvider ?? activeConfig.provider}`}
         config={activeConfig}
+        defaultProvider={selectedProvider}
         playing={false}
         allowPreview={false}
         saving={savingSettings}
@@ -783,7 +800,7 @@ export function SpeechPrefetchPanel({
             variant="ghost"
             className="shrink-0 px-1.5"
             onClick={() => {
-              if (onOpenSettings) onOpenSettings();
+              if (onOpenSettings) onOpenSettings(selectedProvider);
               else setEditingSettings(true);
             }}
           >

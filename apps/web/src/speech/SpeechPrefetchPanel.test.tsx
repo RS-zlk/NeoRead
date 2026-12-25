@@ -996,3 +996,96 @@ it("hides stale failure error after switching models and offers resume when prio
   expect(host.textContent).toContain("2 / 4");
   expect(findButton("继续预下载")).toBeDefined();
 });
+
+it("defaults prefetch source and speech settings to the document's running or cached provider", async () => {
+  const multiConfig: SpeechConfig = {
+    ...savedConfig,
+    provider: "fish",
+    profiles: {
+      openai: {
+        provider: "openai",
+        baseUrl: "http://127.0.0.1:8000/v1",
+        model: "qwen3-tts-0.6b",
+        voice: "Vivian",
+        hasKey: false,
+        revision: "rev-1",
+      },
+    },
+  };
+  vi.mocked(api.speechConfig).mockResolvedValue(multiConfig);
+  vi.mocked(api.speechPrefetchStatus).mockResolvedValue({
+    documentId: "doc-1",
+    state: "idle",
+    scope: "translation",
+    provider: "openai",
+    model: "qwen3-tts-0.6b",
+    voice: "Vivian",
+    total: 0,
+    completed: 0,
+    cached: 0,
+    synthesized: 0,
+    failed: 0,
+    totalChars: 0,
+    cacheFiles: 1,
+    cacheBytes: 2048,
+  });
+  vi.mocked(api.checkSpeechCache).mockResolvedValue({
+    total: 1,
+    cached: 1,
+    missing: 0,
+    missingChars: 0,
+    cacheFiles: 1,
+    cacheBytes: 2048,
+  });
+
+  // 1. SpeechPrefetchPanel defaults its source to the document's cached provider (openai)
+  // and checks cache with provider: "openai".
+  await act(async () =>
+    root.render(
+      <SpeechPrefetchPanel documentId="doc-1" config={multiConfig} />,
+    ),
+  );
+  await act(async () => Promise.resolve());
+  await act(async () => Promise.resolve());
+
+  expect(api.checkSpeechCache).toHaveBeenLastCalledWith(
+    "doc-1",
+    { revision: "rev-1", provider: "openai", texts: ["第一段译文。"] },
+    expect.any(AbortSignal),
+  );
+  expect(host.textContent).toContain("OpenAI 兼容 · Vivian");
+  expect(host.textContent).toContain("已全部缓存");
+
+  // 2. ReadAloud toolbar settings opens directly on openai (the document's cached/running source)
+  // instead of global fish.
+  const reader = {
+    getSpeechPage: vi.fn().mockResolvedValue([]),
+    getPageCount: () => 1,
+  } as unknown as ReaderAdapter;
+  const ref = createRef<ReadAloudHandle>();
+  await act(async () =>
+    root.render(
+      <ReadAloud
+        ref={ref}
+        active
+        pdf
+        documentId="doc-1"
+        reader={reader}
+        page={1}
+        highlight
+      />,
+    ),
+  );
+  await act(async () => findButton("朗读")!.click());
+  await act(async () => Promise.resolve());
+  await act(async () => Promise.resolve());
+
+  const settingsBtn = findButton("朗读设置")!;
+  await act(async () => settingsBtn.click());
+  await act(async () => Promise.resolve());
+
+  const urlInput = document.querySelector<HTMLInputElement>(
+    'input[value="http://127.0.0.1:8000/v1"]',
+  );
+  expect(urlInput).not.toBeNull();
+});

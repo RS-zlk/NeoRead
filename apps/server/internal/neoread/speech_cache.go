@@ -147,11 +147,30 @@ func removeSpeechWaiter(list []*speechPoolWaiter, target *speechPoolWaiter) []*s
 	return list
 }
 
+type speechCacheSourceRef struct {
+	Provider  string `json:"provider"`
+	BaseURL   string `json:"baseUrl,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Voice     string `json:"voice,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+func (ref speechCacheSourceRef) config() speechConfig {
+	return speechConfig{
+		Provider: ref.Provider,
+		BaseURL:  ref.BaseURL,
+		Model:    ref.Model,
+		Voice:    ref.Voice,
+	}
+}
+
 type speechCacheManifest struct {
 	PreferredConfigKey string                              `json:"preferredConfigKey,omitempty"`
 	Version            int                                 `json:"version"`
 	LastPlayedAt       string                              `json:"lastPlayedAt,omitempty"`
 	Models             []string                            `json:"models,omitempty"`
+	LastSource         *speechCacheSourceRef               `json:"lastSource,omitempty"`
 	Entries            map[string]speechCacheManifestEntry `json:"entries"`
 }
 
@@ -297,6 +316,7 @@ type speechCacheState struct {
 	pools          map[string]*speechServicePool
 	lastTouched    map[string]time.Time
 	recordedModels map[string]map[string]bool
+	recordedSource map[string]string
 }
 
 func (s *Server) speechPoolFor(cfg speechConfig) *speechServicePool {
@@ -989,6 +1009,14 @@ func (s *Server) recordSpeechManifestEntry(ctx context.Context, job *speechPrefe
 	observed = append(observed, cfg.Model)
 	observed = append(observed, job.reusedModels...)
 	manifest.Models = mergeObservedSpeechModels(manifest.Models, observed...)
+	manifest.LastSource = &speechCacheSourceRef{
+		Provider:  cfg.Provider,
+		BaseURL:   strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		Model:     cfg.Model,
+		Voice:     cfg.Voice,
+		Scope:     job.scope,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	// Only the atomic rename and terminal transition need to exclude cancellation.
 	return writeSpeechManifestToDir(dir, manifest, func(tmp, path string) error {
 		s.speechCache.mu.Lock()
@@ -1007,17 +1035,26 @@ func (s *Server) recordSpeechManifestEntry(ctx context.Context, job *speechPrefe
 	})
 }
 
-func (s *Server) recordSpeechObservedModel(ctx context.Context, docID string, gen uint64, model string) {
-	model = strings.TrimSpace(model)
-	if model == "" {
+func (s *Server) recordSpeechObservedWrite(ctx context.Context, docID string, gen uint64, cfg speechConfig, recordSource bool, scope string) {
+	model := strings.TrimSpace(cfg.Model)
+	sourceTag := ""
+	if recordSource && cfg.Provider != "" {
+		sourceTag = speechConfigKey(cfg) + ":" + scope
+	}
+	if model == "" && sourceTag == "" {
 		return
 	}
 	s.speechCache.mu.Lock()
-	if s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen || s.speechCache.recordedModels[docID][model] {
+	if s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen {
 		s.speechCache.mu.Unlock()
 		return
 	}
+	needModel := model != "" && !s.speechCache.recordedModels[docID][model]
+	needSource := sourceTag != "" && s.speechCache.recordedSource[docID] != sourceTag
 	s.speechCache.mu.Unlock()
+	if !needModel && !needSource {
+		return
+	}
 
 	docIO := s.speechDocIO(docID)
 	docIO.RLock()
@@ -1029,9 +1066,10 @@ func (s *Server) recordSpeechObservedModel(ctx context.Context, docID string, ge
 	}
 	s.speechCache.mu.Lock()
 	blocked := s.speechCache.clearing[docID] != nil || s.speechCache.cacheGen[docID] != gen
-	already := s.speechCache.recordedModels[docID][model]
+	needModel = model != "" && !s.speechCache.recordedModels[docID][model]
+	needSource = sourceTag != "" && s.speechCache.recordedSource[docID] != sourceTag
 	s.speechCache.mu.Unlock()
-	if blocked || already {
+	if blocked || (!needModel && !needSource) {
 		return
 	}
 	dir, err := s.speechCacheDirectory(docID, false)
@@ -1045,8 +1083,32 @@ func (s *Server) recordSpeechObservedModel(ctx context.Context, docID string, ge
 			Entries: make(map[string]speechCacheManifestEntry),
 		}
 	}
-	if !slices.Contains(manifest.Models, model) {
+	changed := false
+	if needModel && !slices.Contains(manifest.Models, model) {
 		manifest.Models = mergeObservedSpeechModels(manifest.Models, model)
+		changed = true
+	}
+	if needSource {
+		base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+		sameLast := manifest.LastSource != nil &&
+			manifest.LastSource.Provider == cfg.Provider &&
+			strings.TrimRight(strings.TrimSpace(manifest.LastSource.BaseURL), "/") == base &&
+			manifest.LastSource.Model == cfg.Model &&
+			manifest.LastSource.Voice == cfg.Voice &&
+			(scope == "" || manifest.LastSource.Scope == scope)
+		if !sameLast {
+			manifest.LastSource = &speechCacheSourceRef{
+				Provider:  cfg.Provider,
+				BaseURL:   base,
+				Model:     cfg.Model,
+				Voice:     cfg.Voice,
+				Scope:     scope,
+				UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			}
+			changed = true
+		}
+	}
+	if changed {
 		err := writeSpeechManifestToDir(dir, manifest, func(tmp, path string) error {
 			s.speechCache.mu.Lock()
 			defer s.speechCache.mu.Unlock()
@@ -1064,15 +1126,122 @@ func (s *Server) recordSpeechObservedModel(ctx context.Context, docID string, ge
 	}
 	s.speechCache.mu.Lock()
 	if s.speechCache.clearing[docID] == nil && s.speechCache.cacheGen[docID] == gen {
-		if s.speechCache.recordedModels == nil {
-			s.speechCache.recordedModels = make(map[string]map[string]bool)
+		if model != "" {
+			if s.speechCache.recordedModels == nil {
+				s.speechCache.recordedModels = make(map[string]map[string]bool)
+			}
+			if s.speechCache.recordedModels[docID] == nil {
+				s.speechCache.recordedModels[docID] = make(map[string]bool)
+			}
+			s.speechCache.recordedModels[docID][model] = true
 		}
-		if s.speechCache.recordedModels[docID] == nil {
-			s.speechCache.recordedModels[docID] = make(map[string]bool)
+		if sourceTag != "" {
+			if s.speechCache.recordedSource == nil {
+				s.speechCache.recordedSource = make(map[string]string)
+			}
+			s.speechCache.recordedSource[docID] = sourceTag
 		}
-		s.speechCache.recordedModels[docID][model] = true
 	}
 	s.speechCache.mu.Unlock()
+}
+
+// playbackSpeechConnection selects the document's active running prefetch
+// profile, or its preferred pre-downloaded provider profile when different from
+// the global active provider, so playing a document mid-download or after
+// pre-download automatically uses that document's own source without manual
+// switching in speech settings.
+func (s *Server) playbackSpeechConnection(docID string, global speechConnection) speechConnection {
+	if docID == "" {
+		return global
+	}
+	s.speechCache.mu.Lock()
+	var runningProvider, runningConfigKey string
+	if job := s.speechCache.jobs[docID]; job != nil && job.state == "running" && job.cancelKind == "" {
+		runningProvider = job.provider
+		runningConfigKey = job.configKey
+	}
+	s.speechCache.mu.Unlock()
+	if runningProvider != "" {
+		profile, ok := global.profileByProvider(runningProvider)
+		if ok && profile.valid() && !profile.missingKey() && speechConfigKey(profile.speechConfig) == runningConfigKey {
+			return speechConnection{speechProfile: profile}
+		}
+		return global
+	}
+	stats, validKeys, ok := s.scanSpeechCacheDirCtx(context.Background(), docID)
+	if !ok || stats.validFiles == 0 {
+		return global
+	}
+	source, found := s.preferredDocumentSpeechSource(docID, global, global.valid() && global.Revision != "", validKeys)
+	if !found || source.Provider == "" || source.Provider == global.Provider {
+		return global
+	}
+	profile, ok := global.profileByProvider(source.Provider)
+	if !ok || !profile.valid() || profile.missingKey() {
+		return global
+	}
+	if speechConfigKey(profile.speechConfig) == speechConfigKey(source.config()) {
+		return speechConnection{speechProfile: profile}
+	}
+	// Also allow model-switch siblings for the same (provider, baseUrl, voice).
+	if profile.Provider == source.Provider &&
+		strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/") == strings.TrimRight(strings.TrimSpace(source.BaseURL), "/") &&
+		profile.Voice == source.Voice {
+		return speechConnection{speechProfile: profile}
+	}
+	return global
+}
+
+func (s *Server) preferredDocumentSpeechSource(docID string, conn speechConnection, hasConfig bool, validKeys map[string]int64) (speechCacheSourceRef, bool) {
+	dir, err := s.speechCacheDirectory(docID, false)
+	if err != nil {
+		return speechCacheSourceRef{}, false
+	}
+	manifest, ok := readSpeechManifestFromDir(dir)
+	if !ok {
+		return speechCacheSourceRef{}, false
+	}
+	var activeKey string
+	if hasConfig && conn.valid() && conn.Revision != "" {
+		activeKey = speechConfigKey(conn.speechConfig)
+	}
+	var verifiedCompleted []speechCacheManifestEntry
+	for id, entry := range manifest.Entries {
+		if !entry.Complete || len(entry.Keys) == 0 || !validSpeechPrefetchScope(entry.Scope) || id != speechManifestEntryID(entry.ConfigKey, entry.Scope) || speechConfigKey(entry.config()) != entry.ConfigKey {
+			continue
+		}
+		allPresent := true
+		for _, key := range entry.Keys {
+			if _, found := validKeys[key]; !found || !validSpeechDigest(key) {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			verifiedCompleted = append(verifiedCompleted, entry)
+		}
+	}
+	if len(verifiedCompleted) > 0 {
+		sort.Slice(verifiedCompleted, func(i, j int) bool {
+			a, b := verifiedCompleted[i], verifiedCompleted[j]
+			if a.ConfigKey != b.ConfigKey || a.CompletedAt != b.CompletedAt {
+				return speechSourceBefore(a.ConfigKey, a.CompletedAt, b.ConfigKey, b.CompletedAt, activeKey, manifest.PreferredConfigKey)
+			}
+			return a.Scope < b.Scope
+		})
+		best := verifiedCompleted[0]
+		return speechCacheSourceRef{
+			Provider: best.Provider,
+			BaseURL:  best.BaseURL,
+			Model:    best.Model,
+			Voice:    best.Voice,
+			Scope:    best.Scope,
+		}, true
+	}
+	if manifest.LastSource != nil && manifest.LastSource.Provider != "" {
+		return *manifest.LastSource, true
+	}
+	return speechCacheSourceRef{}, false
 }
 
 func (s *Server) touchSpeechLastPlayed(docID string, gen uint64) {
@@ -1203,7 +1372,8 @@ func (s *Server) readOtherSpeechSource(docID string, active speechConfig, text s
 		return nil, "", false
 	}
 	current := speechConfigKey(active)
-	for _, entry := range manifest.completedSources() {
+	completed := manifest.completedSources()
+	for _, entry := range completed {
 		if entry.ConfigKey == current {
 			continue
 		}
@@ -1217,6 +1387,22 @@ func (s *Server) readOtherSpeechSource(docID string, active speechConfig, text s
 			}
 			if data, kind, ok := s.readSpeechCache(docID, key); ok {
 				return data, kind, true
+			}
+		}
+	}
+	// When no completed full-document source exists yet (e.g. a prefetch was
+	// paused/canceled partway through), reuse verified clips from the
+	// document's most recent prefetch source without issuing upstream calls.
+	if len(completed) == 0 && manifest.LastSource != nil && manifest.LastSource.Provider != "" {
+		lastCfg := manifest.LastSource.config()
+		if speechConfigKey(lastCfg) != current {
+			for _, model := range speechCandidateModels(lastCfg, manifest, true) {
+				cand := lastCfg
+				cand.Model = model
+				key := speechCacheKey(cand, text)
+				if data, kind, ok := s.readSpeechCache(docID, key); ok {
+					return data, kind, true
+				}
 			}
 		}
 	}
@@ -1471,6 +1657,7 @@ func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int
 		delete(s.speechCache.jobs, docID)
 		delete(s.speechCache.lastTouched, docID)
 		delete(s.speechCache.recordedModels, docID)
+		delete(s.speechCache.recordedSource, docID)
 	}
 	dir, err := s.speechCacheDirectory(docID, false)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1531,8 +1718,22 @@ func (s *Server) deleteOneSpeechCacheTarget(target speechCacheDeleteTarget) (int
 	delete(manifest.Entries, entryID)
 	if sources := manifest.completedSources(); len(sources) > 0 {
 		manifest.PreferredConfigKey = sources[0].ConfigKey
+		if manifest.LastSource != nil && speechConfigKey(manifest.LastSource.config()) == target.ConfigKey {
+			best := sources[0]
+			manifest.LastSource = &speechCacheSourceRef{
+				Provider:  best.Provider,
+				BaseURL:   best.BaseURL,
+				Model:     best.Model,
+				Voice:     best.Voice,
+				Scope:     best.Scope,
+				UpdatedAt: best.CompletedAt,
+			}
+		}
 	} else {
 		manifest.PreferredConfigKey = ""
+		if manifest.LastSource != nil && speechConfigKey(manifest.LastSource.config()) == target.ConfigKey {
+			manifest.LastSource = nil
+		}
 	}
 	keepKeys := make(map[string]bool)
 	for _, remaining := range manifest.Entries {
@@ -1600,11 +1801,11 @@ func (s *Server) finishSpeechFlight(key string, flight *speechFlight, result spe
 // cancel and join it before removing cache files. Each caller retains independent
 // cancellation; the last departing waiter cancels the flight immediately.
 func (s *Server) synthesizeCachedSpeech(ctx context.Context, docID string, conn speechConnection, text string, bypassCache bool, priority speechPriority) (speechSynthResult, bool, error) {
-	res, cached, _, _, err := s.synthesizeCachedSpeechResolved(ctx, docID, conn, text, bypassCache, priority)
+	res, cached, _, _, err := s.synthesizeCachedSpeechResolved(ctx, docID, conn, text, bypassCache, priority, "")
 	return res, cached, err
 }
 
-func (s *Server) synthesizeCachedSpeechResolved(ctx context.Context, docID string, conn speechConnection, text string, bypassCache bool, priority speechPriority) (speechSynthResult, bool, string, string, error) {
+func (s *Server) synthesizeCachedSpeechResolved(ctx context.Context, docID string, conn speechConnection, text string, bypassCache bool, priority speechPriority, prefetchScope string) (speechSynthResult, bool, string, string, error) {
 	if !safeSpeechDocumentID(docID) {
 		return speechSynthResult{}, false, "", "", errors.New("invalid document id")
 	}
@@ -1708,7 +1909,7 @@ func (s *Server) synthesizeCachedSpeechResolved(ctx context.Context, docID strin
 						result = speechSynthResult{upstreamStatus: result.upstreamStatus, reason: "canceled", canceled: true}
 						writeErr = nil
 					} else if writeErr == nil {
-						s.recordSpeechObservedModel(flight.ctx, docID, gen, conn.Model)
+						s.recordSpeechObservedWrite(flight.ctx, docID, gen, conn.speechConfig, priority == speechPriorityLow, prefetchScope)
 					}
 				}
 			}

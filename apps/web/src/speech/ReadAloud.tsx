@@ -66,9 +66,11 @@ import {
 import type { SpeechStart } from "./text";
 import {
   changesSpeechService,
+  configuredSpeechProfiles,
   localSpeech,
   needsSpeechSetup as needsSetup,
   providers,
+  type Provider,
 } from "./providers";
 import { SpeechPrefetchPanel } from "./SpeechPrefetchPanel";
 import { SpeechSettings } from "./SpeechSettings";
@@ -263,6 +265,9 @@ export function ReadAloud({
 }) {
   const [enabled, setEnabled] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [settingsProvider, setSettingsProvider] = useState<
+    Provider | undefined
+  >();
   const [prefetchOpen, setPrefetchOpen] = useState(false);
   const [prefetchStatus, setPrefetchStatus] = useState<SpeechPrefetchStatus>();
   const [syncedPrefetchSeq, setSyncedPrefetchSeq] = useState(0);
@@ -367,6 +372,7 @@ export function ReadAloud({
   const close = () => {
     stop();
     setEditing(false);
+    setSettingsProvider(undefined);
     setPrefetchOpen(false);
     setRateOpen(false);
     setSaveError("");
@@ -525,6 +531,7 @@ export function ReadAloud({
     prefetchStatusSeq.current++;
     setPrefetchStatus(undefined);
     setSyncedPrefetchSeq(0);
+    setSettingsProvider(undefined);
   }, [documentId]);
   useEffect(() => {
     if (
@@ -550,6 +557,18 @@ export function ReadAloud({
     };
   }, [active, enabled, pdf, documentId, prefetchOpen]);
   const prefetchRunning = prefetchStatus?.state === "running";
+  const documentSpeechProvider =
+    !!documentId &&
+    !!prefetchStatus &&
+    prefetchStatus.documentId === documentId &&
+    prefetchStatus.provider &&
+    (prefetchStatus.state === "running" ||
+      (prefetchStatus.cacheFiles ?? 0) > 0) &&
+    prefetchStatus.provider in providers &&
+    (config?.provider === prefetchStatus.provider ||
+      !!config?.profiles?.[prefetchStatus.provider as Provider])
+      ? (prefetchStatus.provider as Provider)
+      : undefined;
   useEffect(() => {
     if (
       !active ||
@@ -721,7 +740,14 @@ export function ReadAloud({
     }
     stop();
     setSaveError("");
-    if (needsSetup(saved)) {
+    const canUseDocumentSource =
+      typeof target !== "string" &&
+      !!documentId &&
+      !!documentSpeechProvider &&
+      configuredSpeechProfiles(saved).some(
+        (item) => item.provider === documentSpeechProvider,
+      );
+    if (needsSetup(saved) && !canUseDocumentSource) {
       setEditing(true);
       return;
     }
@@ -1246,9 +1272,10 @@ export function ReadAloud({
                   config={config}
                   syncedStatus={prefetchStatus}
                   syncedStatusSeq={syncedPrefetchSeq}
-                  onOpenSettings={() => {
+                  onOpenSettings={(provider) => {
                     setPrefetchOpen(false);
                     setSaveError("");
+                    setSettingsProvider(provider);
                     setEditing(true);
                   }}
                   onConfigConflict={() => void recoverConfigConflict()}
@@ -1266,7 +1293,11 @@ export function ReadAloud({
               if (open) {
                 setPrefetchOpen(false);
                 setSaveError("");
-              } else previewPending.current = false;
+                setSettingsProvider(undefined);
+              } else {
+                previewPending.current = false;
+                setSettingsProvider(undefined);
+              }
               setEditing(open);
             }}
           >
@@ -1289,12 +1320,15 @@ export function ReadAloud({
             >
               <PopoverTitle>{settings}</PopoverTitle>
               <SpeechSettings
+                key={`${config.revision || "init"}:${settingsProvider ?? documentSpeechProvider ?? config.provider}`}
                 config={config}
+                defaultProvider={settingsProvider ?? documentSpeechProvider}
                 playing={!!playback && !playback.error}
                 saving={saving}
                 error={saveError}
                 onCancel={() => {
                   setSaveError("");
+                  setSettingsProvider(undefined);
                   setEditing(false);
                   if (!config.revision) close();
                 }}

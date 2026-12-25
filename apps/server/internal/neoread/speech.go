@@ -495,28 +495,32 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 		}
 		defer doneTask()
 	}
+	effectiveConn := conn
+	if docID != "" && !bypassCache {
+		effectiveConn = s.playbackSpeechConnection(docID, conn)
+	}
 	started := time.Now()
 	rid := requestID(r.Context())
-	s.diagnosticEvent(slog.LevelInfo, "speech.start", "requestId", rid, "provider", conn.Provider)
+	s.diagnosticEvent(slog.LevelInfo, "speech.start", "requestId", rid, "provider", effectiveConn.Provider)
 	status, reason, cached := 0, "network", false
 	defer func() {
 		level := slog.LevelError
 		if reason == "success" || reason == "canceled" {
 			level = slog.LevelInfo
 		}
-		s.diagnosticEvent(level, "speech.finish", "requestId", rid, "provider", conn.Provider, "upstreamStatus", status, "reasonCode", reason, "cached", cached, "durationMs", time.Since(started).Milliseconds())
+		s.diagnosticEvent(level, "speech.finish", "requestId", rid, "provider", effectiveConn.Provider, "upstreamStatus", status, "reasonCode", reason, "cached", cached, "durationMs", time.Since(started).Milliseconds())
 	}()
 	var res speechSynthResult
 	var writeErr error
 	var gen uint64
 	if docID != "" {
 		gen = s.speechCacheGeneration(docID)
-		res, cached, writeErr = s.synthesizeCachedSpeech(ctx, docID, conn, input.Text, bypassCache, speechPriorityHigh)
+		res, cached, writeErr = s.synthesizeCachedSpeech(ctx, docID, effectiveConn, input.Text, bypassCache, speechPriorityHigh)
 		if writeErr != nil && !errors.Is(writeErr, errSpeechCacheClearing) && !errors.Is(writeErr, errSpeechDocumentUnavailable) {
-			s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed", "requestId", rid, "documentId", docID, "provider", conn.Provider)
+			s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed", "requestId", rid, "documentId", docID, "provider", effectiveConn.Provider)
 		}
 	} else {
-		res = s.synthesizeWithPriority(ctx, conn, input.Text, speechPriorityHigh)
+		res = s.synthesizeWithPriority(ctx, effectiveConn, input.Text, speechPriorityHigh)
 	}
 	status = res.upstreamStatus
 	reason = res.reason

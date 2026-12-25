@@ -167,16 +167,18 @@ func normalizeSpeechTexts(raw []string, allowEmpty bool) ([]string, int, bool) {
 }
 
 func (s *Server) speechPrefetchStatusForCtx(ctx context.Context, docID string) (speechPrefetchStatus, bool) {
-	stats, ok := s.speechCacheStatsCtx(ctx, docID)
+	stats, validKeys, ok := s.scanSpeechCacheDirCtx(ctx, docID)
 	if !ok {
 		return speechPrefetchStatus{}, false
 	}
 	conn, configErr := s.loadSpeechConfig()
 	s.speechCache.mu.Lock()
-	defer s.speechCache.mu.Unlock()
 	if job := s.speechCache.jobs[docID]; job != nil {
-		return job.snapshot(stats), true
+		snap := job.snapshot(stats)
+		s.speechCache.mu.Unlock()
+		return snap, true
 	}
+	s.speechCache.mu.Unlock()
 	status := speechPrefetchStatus{
 		DocumentID:    docID,
 		State:         "idle",
@@ -184,6 +186,15 @@ func (s *Server) speechPrefetchStatusForCtx(ctx context.Context, docID string) (
 		CacheBytes:    stats.validBytes,
 		DiskBytes:     stats.diskBytes,
 		ResidualFiles: stats.residualFiles,
+	}
+	if stats.validFiles > 0 {
+		if source, ok := s.preferredDocumentSpeechSource(docID, conn, configErr == nil, validKeys); ok {
+			status.Provider = source.Provider
+			status.Model = source.Model
+			status.Voice = source.Voice
+			status.Scope = source.Scope
+			return status, true
+		}
 	}
 	if configErr == nil {
 		status.Provider, status.Model, status.Voice = conn.Provider, conn.Model, conn.Voice
@@ -577,7 +588,7 @@ func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *sp
 				if ctx.Err() != nil {
 					return
 				}
-				res, cached, usedKey, usedModel, writeErr := s.synthesizeCachedSpeechResolved(ctx, job.documentID, conn, item.text, false, speechPriorityLow)
+				res, cached, usedKey, usedModel, writeErr := s.synthesizeCachedSpeechResolved(ctx, job.documentID, conn, item.text, false, speechPriorityLow, job.scope)
 				if res.canceled {
 					if ctx.Err() != nil || errors.Is(writeErr, errSpeechCacheClearing) || errors.Is(writeErr, errSpeechDocumentUnavailable) {
 						return
@@ -935,6 +946,7 @@ func (s *Server) clearSpeechCacheForDocument(ctx context.Context, docID string) 
 		s.speechCache.cacheGen[docID]++
 		delete(s.speechCache.lastTouched, docID)
 		delete(s.speechCache.recordedModels, docID)
+		delete(s.speechCache.recordedSource, docID)
 		if s.speechCache.jobs[docID] == job {
 			delete(s.speechCache.jobs, docID)
 		}

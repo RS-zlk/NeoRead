@@ -100,6 +100,7 @@ function SpeechSelect({
 
 export function SpeechSettings({
   config,
+  defaultProvider,
   playing,
   allowPreview = true,
   saving,
@@ -108,6 +109,7 @@ export function SpeechSettings({
   onCancel,
 }: {
   config: SpeechConfig;
+  defaultProvider?: Provider;
   playing: boolean;
   allowPreview?: boolean;
   saving: boolean;
@@ -130,9 +132,10 @@ export function SpeechSettings({
     };
   };
   const native = nativeProvider();
+  const initialProvider = defaultProvider ?? config.provider;
   const [draft, setDraft] = useState(() =>
     initial(
-      systemSpeech(config.provider) ? (native ?? "fish") : config.provider,
+      systemSpeech(initialProvider) ? (native ?? "fish") : initialProvider,
     ),
   );
   const [confirmed, setConfirmed] = useState(true);
