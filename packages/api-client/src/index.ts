@@ -76,6 +76,16 @@ export type SpeechConfig = components["schemas"]["SpeechConfig"];
 export type SpeechCatalog = components["schemas"]["SpeechCatalog"];
 export type SpeechOption = components["schemas"]["SpeechOption"];
 export type SpeechUpdate = components["schemas"]["SpeechUpdate"];
+export type SpeechPrefetchScope = components["schemas"]["SpeechPrefetchScope"];
+export type SpeechPrefetchInput = components["schemas"]["SpeechPrefetchInput"];
+export type SpeechPrefetchStatus =
+  components["schemas"]["SpeechPrefetchStatus"];
+export type SpeechCacheCheckInput =
+  components["schemas"]["SpeechCacheCheckInput"];
+export type SpeechCacheCheckResult =
+  components["schemas"]["SpeechCacheCheckResult"];
+export type SpeechCacheClearResult =
+  components["schemas"]["SpeechCacheClearResult"];
 export function configureAPI(token: string) {
   sessionToken = token;
 }
@@ -1395,6 +1405,47 @@ export const api = {
     });
     return response.blob();
   },
+  speechPrefetchStatus: (documentId: string, signal?: AbortSignal) =>
+    request<SpeechPrefetchStatus>(
+      `/api/documents/${encodeURIComponent(documentId)}/speech/prefetch`,
+      { signal },
+    ),
+  startSpeechPrefetch: (
+    documentId: string,
+    input: SpeechPrefetchInput,
+    signal?: AbortSignal,
+  ) =>
+    request<SpeechPrefetchStatus>(
+      `/api/documents/${encodeURIComponent(documentId)}/speech/prefetch`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
+      },
+    ),
+  cancelSpeechPrefetch: (documentId: string) =>
+    request<SpeechPrefetchStatus>(
+      `/api/documents/${encodeURIComponent(documentId)}/speech/prefetch`,
+      { method: "DELETE" },
+    ),
+  checkSpeechCache: (
+    documentId: string,
+    input: SpeechCacheCheckInput,
+    signal?: AbortSignal,
+  ) =>
+    request<SpeechCacheCheckResult>(
+      `/api/documents/${encodeURIComponent(documentId)}/speech/cache/check`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
+      },
+    ),
+  clearSpeechCache: (documentId: string) =>
+    request<SpeechCacheClearResult>(
+      `/api/documents/${encodeURIComponent(documentId)}/speech/cache`,
+      { method: "DELETE" },
+    ),
   ocr: () => request<OCRStatus>("/api/ocr"),
   updateOCR: (payload: OCRAction) =>
     request<OCRStatus>("/api/ocr", {

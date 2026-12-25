@@ -1,0 +1,764 @@
+package neoread
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxSpeechPrefetchBody  = 4 << 20
+	maxSpeechPrefetchTexts = 10000
+)
+
+// speechPrefetchBeforeInitialSnapshot is a test hook invoked after publishing a
+// prefetch job and scanning disk stats, before taking the initial HTTP snapshot.
+// Always nil in production.
+var speechPrefetchBeforeInitialSnapshot func(docID string)
+
+type speechTextList []string
+
+func (texts *speechTextList) UnmarshalJSON(data []byte) error {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		return errors.New("texts must be an array of strings")
+	}
+	parsed := make(speechTextList, len(raw))
+	for i, item := range raw {
+		var value *string
+		if err := json.Unmarshal(item, &value); err != nil || value == nil {
+			return errors.New("texts must contain only strings")
+		}
+		parsed[i] = *value
+	}
+	*texts = parsed
+	return nil
+}
+
+type speechPrefetchStatus struct {
+	DocumentID    string `json:"documentId"`
+	State         string `json:"state"`
+	Scope         string `json:"scope,omitempty"`
+	Total         int    `json:"total"`
+	Completed     int    `json:"completed"`
+	Cached        int    `json:"cached"`
+	Synthesized   int    `json:"synthesized"`
+	Failed        int    `json:"failed"`
+	TotalChars    int    `json:"totalChars"`
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Voice         string `json:"voice,omitempty"`
+	Error         string `json:"error,omitempty"`
+	CacheFiles    int    `json:"cacheFiles"`
+	CacheBytes    int64  `json:"cacheBytes"`
+	DiskBytes     int64  `json:"diskBytes"`
+	ResidualFiles int    `json:"residualFiles,omitempty"`
+}
+
+type speechPrefetchJob struct {
+	taskID      string
+	requestID   string
+	documentID  string
+	revision    string
+	scope       string
+	provider    string
+	model       string
+	voice       string
+	state       string
+	total       int
+	completed   int
+	cached      int
+	synthesized int
+	failed      int
+	totalChars  int
+	errMessage  string
+	cancelKind  string // "user", "config", "clear", "error", or ""
+	cancel      context.CancelFunc
+	done        chan struct{}
+}
+
+func (j *speechPrefetchJob) snapshot(stats speechCacheDiskStats) speechPrefetchStatus {
+	return speechPrefetchStatus{
+		DocumentID:    j.documentID,
+		State:         j.state,
+		Scope:         j.scope,
+		Total:         j.total,
+		Completed:     j.completed,
+		Cached:        j.cached,
+		Synthesized:   j.synthesized,
+		Failed:        j.failed,
+		TotalChars:    j.totalChars,
+		Provider:      j.provider,
+		Model:         j.model,
+		Voice:         j.voice,
+		Error:         j.errMessage,
+		CacheFiles:    stats.validFiles,
+		CacheBytes:    stats.validBytes,
+		DiskBytes:     stats.diskBytes,
+		ResidualFiles: stats.residualFiles,
+	}
+}
+
+func decodeWithLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		fail(w, 400, "无效的请求内容")
+		return false
+	}
+	var extra json.RawMessage
+	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
+		fail(w, 400, "无效的请求内容")
+		return false
+	}
+	return true
+}
+
+func validSpeechPrefetchScope(scope string) bool {
+	return scope == "translation" || scope == "source" || scope == "both"
+}
+
+func normalizeSpeechTexts(raw []string, allowEmpty bool) ([]string, int, bool) {
+	if len(raw) > maxSpeechPrefetchTexts {
+		return nil, 0, false
+	}
+	seen := make(map[string]bool, len(raw))
+	texts := make([]string, 0, len(raw))
+	totalChars := 0
+	for _, item := range raw {
+		if utf8.RuneCountInString(item) > 1000 {
+			return nil, 0, false
+		}
+		text := strings.TrimSpace(item)
+		if text == "" {
+			return nil, 0, false
+		}
+		chars := utf8.RuneCountInString(text)
+		if chars > 1000 {
+			return nil, 0, false
+		}
+		if seen[text] {
+			continue
+		}
+		seen[text] = true
+		texts = append(texts, text)
+		totalChars += chars
+	}
+	if !allowEmpty && len(texts) == 0 {
+		return nil, 0, false
+	}
+	return texts, totalChars, true
+}
+
+func (s *Server) speechPrefetchStatusForCtx(ctx context.Context, docID string) (speechPrefetchStatus, bool) {
+	stats, ok := s.speechCacheStatsCtx(ctx, docID)
+	if !ok {
+		return speechPrefetchStatus{}, false
+	}
+	conn, configErr := s.loadSpeechConfig()
+	s.speechCache.mu.Lock()
+	defer s.speechCache.mu.Unlock()
+	if job := s.speechCache.jobs[docID]; job != nil {
+		return job.snapshot(stats), true
+	}
+	status := speechPrefetchStatus{
+		DocumentID:    docID,
+		State:         "idle",
+		CacheFiles:    stats.validFiles,
+		CacheBytes:    stats.validBytes,
+		DiskBytes:     stats.diskBytes,
+		ResidualFiles: stats.residualFiles,
+	}
+	if configErr == nil {
+		status.Provider, status.Model, status.Voice = conn.Provider, conn.Model, conn.Voice
+	}
+	return status, true
+}
+
+func (s *Server) speechPrefetchStatusFor(docID string) speechPrefetchStatus {
+	status, _ := s.speechPrefetchStatusForCtx(context.Background(), docID)
+	return status
+}
+
+func (s *Server) getSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	ctx, finish, status, msg, code := s.beginSpeechDocumentTask(r.Context(), docID)
+	if status != 0 {
+		failWithCode(w, status, msg, code)
+		return
+	}
+	defer finish()
+	out, ok := s.speechPrefetchStatusForCtx(ctx, docID)
+	if !ok {
+		if r.Context().Err() == nil {
+			failWithCode(w, 409, "文档不可用", "document_unavailable")
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, out)
+}
+
+func (s *Server) checkSpeechCache(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	ctx, finish, status, msg, code := s.beginSpeechDocumentTask(r.Context(), docID)
+	if status != 0 {
+		failWithCode(w, status, msg, code)
+		return
+	}
+	defer finish()
+	var input struct {
+		Revision string         `json:"revision"`
+		Texts    speechTextList `json:"texts"`
+	}
+	if !decodeWithLimit(w, r, &input, maxSpeechPrefetchBody) {
+		return
+	}
+	if input.Texts == nil {
+		fail(w, 400, "待检查的朗读文本无效或超出上限")
+		return
+	}
+	texts, _, ok := normalizeSpeechTexts([]string(input.Texts), true)
+	if !ok {
+		fail(w, 400, "待检查的朗读文本无效或超出上限")
+		return
+	}
+	conn, err := s.loadSpeechConfig()
+	if err != nil {
+		fail(w, 500, "无法读取朗读设置")
+		return
+	}
+	if !conn.valid() || conn.Revision == "" || conn.Revision != input.Revision {
+		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
+		return
+	}
+	cached := 0
+	missingChars := 0
+	corruptSameSize := 0
+	var corruptSameSizeBytes int64
+	for _, text := range texts {
+		if ctx.Err() != nil {
+			if r.Context().Err() == nil {
+				failWithCode(w, 409, "文档不可用", "document_unavailable")
+			}
+			return
+		}
+		key := speechCacheKey(conn.speechConfig, text)
+		state, size := s.inspectSpeechCacheEntry(ctx, docID, key)
+		if ctx.Err() != nil {
+			if r.Context().Err() == nil {
+				failWithCode(w, 409, "文档不可用", "document_unavailable")
+			}
+			return
+		}
+		switch state {
+		case speechCacheHit:
+			cached++
+		case speechCacheCorruptSameSize:
+			corruptSameSize++
+			corruptSameSizeBytes += size
+			missingChars += utf8.RuneCountInString(text)
+		default:
+			missingChars += utf8.RuneCountInString(text)
+		}
+	}
+	stats, ok := s.speechCacheStatsCtx(ctx, docID)
+	if !ok {
+		if r.Context().Err() == nil {
+			failWithCode(w, 409, "文档不可用", "document_unavailable")
+		}
+		return
+	}
+	if corruptSameSize > 0 {
+		stats.validFiles = max(0, stats.validFiles-corruptSameSize)
+		stats.validBytes = max(int64(0), stats.validBytes-corruptSameSizeBytes)
+		stats.residualFiles += corruptSameSize
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, struct {
+		Total         int   `json:"total"`
+		Cached        int   `json:"cached"`
+		Missing       int   `json:"missing"`
+		MissingChars  int   `json:"missingChars"`
+		CacheFiles    int   `json:"cacheFiles"`
+		CacheBytes    int64 `json:"cacheBytes"`
+		DiskBytes     int64 `json:"diskBytes"`
+		ResidualFiles int   `json:"residualFiles,omitempty"`
+	}{
+		Total:         len(texts),
+		Cached:        cached,
+		Missing:       len(texts) - cached,
+		MissingChars:  missingChars,
+		CacheFiles:    stats.validFiles,
+		CacheBytes:    stats.validBytes,
+		DiskBytes:     stats.diskBytes,
+		ResidualFiles: stats.residualFiles,
+	})
+}
+
+func (s *Server) startSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	var input struct {
+		Revision string         `json:"revision"`
+		Scope    string         `json:"scope"`
+		Texts    speechTextList `json:"texts"`
+	}
+	if !decodeWithLimit(w, r, &input, maxSpeechPrefetchBody) {
+		return
+	}
+	if input.Texts == nil {
+		fail(w, 400, "没有可预下载的朗读文本，或单句过长")
+		return
+	}
+	if !validSpeechPrefetchScope(input.Scope) {
+		fail(w, 400, "无效的预下载范围")
+		return
+	}
+	texts, totalChars, ok := normalizeSpeechTexts([]string(input.Texts), false)
+	if !ok {
+		fail(w, 400, "没有可预下载的朗读文本，或单句过长")
+		return
+	}
+	conn, err := s.loadSpeechConfig()
+	if err != nil {
+		fail(w, 500, "无法读取朗读设置")
+		return
+	}
+	if !conn.valid() || conn.Revision == "" || conn.Revision != input.Revision {
+		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
+		return
+	}
+	if !conn.ready(w) {
+		return
+	}
+	docCtx, doneTask, status, msg, code := s.beginSpeechDocumentTask(context.Background(), docID)
+	if status != 0 {
+		failWithCode(w, status, msg, code)
+		return
+	}
+	jobCtx, jobCancel := context.WithCancel(docCtx)
+	job := &speechPrefetchJob{
+		taskID:     id(),
+		requestID:  requestID(r.Context()),
+		documentID: docID,
+		revision:   conn.Revision,
+		scope:      input.Scope,
+		provider:   conn.Provider,
+		model:      conn.Model,
+		voice:      conn.Voice,
+		state:      "running",
+		total:      len(texts),
+		totalChars: totalChars,
+		cancel:     jobCancel,
+		done:       make(chan struct{}),
+	}
+
+	s.speechCache.mu.Lock()
+	if s.speechCache.jobs == nil {
+		s.speechCache.jobs = make(map[string]*speechPrefetchJob)
+	}
+	if s.speechCache.clearing[docID] != nil {
+		s.speechCache.mu.Unlock()
+		jobCancel()
+		doneTask()
+		failWithCode(w, 409, "语音缓存正在清理，请重试", "speech_cache_clearing")
+		return
+	}
+	if existing := s.speechCache.jobs[docID]; existing != nil && existing.state == "running" {
+		s.speechCache.mu.Unlock()
+		jobCancel()
+		doneTask()
+		failWithCode(w, 409, "该文档正在预下载语音", "speech_prefetch_running")
+		return
+	}
+	s.speechCache.jobs[docID] = job
+	s.speechCache.mu.Unlock()
+
+	stats, _ := s.speechCacheStatsCtx(jobCtx, docID)
+	if hook := speechPrefetchBeforeInitialSnapshot; hook != nil {
+		hook(docID)
+	}
+	s.speechCache.mu.Lock()
+	snapshot := job.snapshot(stats)
+	s.speechCache.mu.Unlock()
+
+	go s.runSpeechPrefetch(jobCtx, doneTask, job, conn, texts)
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, snapshot)
+}
+
+func (s *Server) runSpeechPrefetch(ctx context.Context, doneTask func(), job *speechPrefetchJob, conn speechConnection, texts []string) {
+	started := time.Now()
+	s.diagnosticEvent(slog.LevelInfo, "speech.prefetch.start",
+		"taskId", job.taskID,
+		"requestId", job.requestID,
+		"documentId", job.documentID,
+		"provider", job.provider,
+		"scope", job.scope,
+		"outcome", "running",
+		"total", job.total,
+		"cached", 0,
+		"synthesized", 0,
+		"failed", 0,
+		"reasonCode", "started",
+		"durationMs", int64(0),
+	)
+	defer func() {
+		job.cancel()
+		doneTask()
+		close(job.done)
+	}()
+
+	workers := 2
+	if conn.local() {
+		workers = 1
+	}
+	if len(texts) < workers {
+		workers = len(texts)
+	}
+	queue := make(chan string, len(texts))
+	for _, text := range texts {
+		queue <- text
+	}
+	close(queue)
+
+	var wg sync.WaitGroup
+	var failReason string
+	var failUpstreamStatus int
+	recordFatal := func(kind, reason, message string, upstreamStatus int) {
+		s.speechCache.mu.Lock()
+		first := job.cancelKind == ""
+		if first {
+			job.cancelKind = kind
+			job.errMessage = message
+			failReason = reason
+			failUpstreamStatus = upstreamStatus
+		}
+		if first && kind == "error" {
+			job.failed++
+		}
+		s.speechCache.mu.Unlock()
+		job.cancel()
+	}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for text := range queue {
+				if ctx.Err() != nil {
+					return
+				}
+				key := speechCacheKey(conn.speechConfig, text)
+				if s.hasSpeechCache(job.documentID, key) {
+					s.speechCache.mu.Lock()
+					job.cached++
+					job.completed++
+					s.speechCache.mu.Unlock()
+					continue
+				}
+				// Re-verify active speech config before sending an uncached sentence upstream.
+				latest, err := s.loadSpeechConfig()
+				if err != nil || latest.Revision != job.revision {
+					recordFatal("config", "config_changed", "朗读设置已更改，预下载已停止", 0)
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				res, cached, writeErr := s.synthesizeCachedSpeech(ctx, job.documentID, conn, text, false)
+				if res.canceled {
+					if ctx.Err() != nil || errors.Is(writeErr, errSpeechCacheClearing) || errors.Is(writeErr, errSpeechDocumentUnavailable) {
+						return
+					}
+					recordFatal("error", "interrupted", "朗读合成意外中断", res.upstreamStatus)
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if res.httpStatus != 0 {
+					recordFatal("error", res.reason, res.message, res.upstreamStatus)
+					return
+				}
+				if writeErr != nil {
+					if errors.Is(writeErr, errSpeechCacheClearing) {
+						return
+					}
+					s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed",
+						"taskId", job.taskID,
+						"requestId", job.requestID,
+						"documentId", job.documentID,
+						"provider", job.provider,
+					)
+					recordFatal("error", "cache_write", "无法写入本地语音缓存", res.upstreamStatus)
+					return
+				}
+				s.speechCache.mu.Lock()
+				if cached {
+					job.cached++
+				} else {
+					job.synthesized++
+				}
+				job.completed++
+				s.speechCache.mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	s.speechCache.mu.Lock()
+	outcome := "completed"
+	reasonCode := "success"
+	switch job.cancelKind {
+	case "error":
+		job.state = "failed"
+		outcome = "failed"
+		reasonCode = failReason
+		if reasonCode == "" {
+			reasonCode = "error"
+		}
+	case "config":
+		job.state = "failed"
+		outcome = "failed"
+		reasonCode = "config_changed"
+		if job.errMessage == "" {
+			job.errMessage = "朗读设置已更改，预下载已停止"
+		}
+	case "user", "clear":
+		job.state = "canceled"
+		outcome = "canceled"
+		reasonCode = job.cancelKind
+	default:
+		if ctx.Err() != nil {
+			job.state = "canceled"
+			outcome = "canceled"
+			reasonCode = "document_closed"
+		} else if job.completed < job.total {
+			job.state = "failed"
+			outcome = "failed"
+			reasonCode = "incomplete"
+			job.failed = job.total - job.completed
+			if job.errMessage == "" {
+				job.errMessage = "预下载未完整完成，请重试"
+			}
+		} else {
+			job.state = "completed"
+		}
+	}
+	cachedCount := job.cached
+	synthCount := job.synthesized
+	failedCount := job.failed
+	upstreamStatus := failUpstreamStatus
+	s.speechCache.mu.Unlock()
+
+	level := slog.LevelInfo
+	if outcome == "failed" {
+		level = slog.LevelError
+	}
+	s.diagnosticEvent(level, "speech.prefetch.finish",
+		"taskId", job.taskID,
+		"requestId", job.requestID,
+		"documentId", job.documentID,
+		"provider", job.provider,
+		"scope", job.scope,
+		"outcome", outcome,
+		"total", job.total,
+		"cached", cachedCount,
+		"synthesized", synthCount,
+		"failed", failedCount,
+		"upstreamStatus", upstreamStatus,
+		"reasonCode", reasonCode,
+		"durationMs", time.Since(started).Milliseconds(),
+	)
+}
+
+func (s *Server) cancelSpeechPrefetchJob(ctx context.Context, docID, kind, message string) bool {
+	s.speechCache.mu.Lock()
+	job := s.speechCache.jobs[docID]
+	if job == nil || job.state != "running" {
+		s.speechCache.mu.Unlock()
+		return true
+	}
+	if job.cancelKind == "" {
+		job.cancelKind = kind
+		if message != "" {
+			job.errMessage = message
+		}
+	}
+	cancel := job.cancel
+	done := job.done
+	s.speechCache.mu.Unlock()
+
+	cancel()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) cancelSpeechPrefetchesOnConfigChange(newRevision string) {
+	s.speechCache.mu.Lock()
+	var toCancel []context.CancelFunc
+	for _, job := range s.speechCache.jobs {
+		if job != nil && job.state == "running" && job.revision != newRevision {
+			job.cancelKind = "config"
+			job.errMessage = "朗读设置已更改，预下载已停止"
+			toCancel = append(toCancel, job.cancel)
+		}
+	}
+	s.speechCache.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+}
+
+func (s *Server) cancelSpeechPrefetch(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	ctx, finish, status, msg, code := s.beginSpeechDocumentTask(r.Context(), docID)
+	if status != 0 {
+		failWithCode(w, status, msg, code)
+		return
+	}
+	defer finish()
+	if !s.cancelSpeechPrefetchJob(ctx, docID, "user", "") {
+		if r.Context().Err() == nil {
+			fail(w, 408, "等待预下载停止超时，请重试")
+		}
+		return
+	}
+	out, ok := s.speechPrefetchStatusForCtx(ctx, docID)
+	if !ok {
+		if r.Context().Err() == nil {
+			failWithCode(w, 409, "文档不可用", "document_unavailable")
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, out)
+}
+
+func (s *Server) clearSpeechCache(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	_, doneTask, status, msg, code := s.beginSpeechDocumentTask(r.Context(), docID)
+	if status != 0 {
+		failWithCode(w, status, msg, code)
+		return
+	}
+	defer doneTask()
+	removedFiles, removedBytes, err := s.clearSpeechCacheForDocument(r.Context(), docID)
+	if err != nil {
+		fail(w, 500, "无法清理本地语音缓存")
+		return
+	}
+	s.diagnosticEvent(slog.LevelInfo, "speech.cache.cleared",
+		"requestId", requestID(r.Context()),
+		"documentId", docID,
+		"removedFiles", removedFiles,
+		"removedBytes", removedBytes,
+	)
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, struct {
+		RemovedFiles int   `json:"removedFiles"`
+		RemovedBytes int64 `json:"removedBytes"`
+	}{removedFiles, removedBytes})
+}
+
+func (s *Server) clearSpeechCacheForDocument(ctx context.Context, docID string) (int, int64, error) {
+	for {
+		s.speechCache.mu.Lock()
+		if wait := s.speechCache.clearing[docID]; wait != nil {
+			s.speechCache.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				<-wait
+				continue
+			}
+		}
+		if s.speechCache.clearing == nil {
+			s.speechCache.clearing = make(map[string]chan struct{})
+		}
+		gate := make(chan struct{})
+		s.speechCache.clearing[docID] = gate
+		job := s.speechCache.jobs[docID]
+		var jobDone <-chan struct{}
+		jobRunning := false
+		if job != nil {
+			jobDone = job.done
+			if job.state == "running" {
+				jobRunning = true
+				if job.cancelKind == "" {
+					job.cancelKind = "clear"
+				}
+			}
+		}
+		var flights []*speechFlight
+		var flightDone []<-chan struct{}
+		for flight := range s.speechCache.active[docID] {
+			flights = append(flights, flight)
+			flightDone = append(flightDone, flight.done)
+		}
+		s.speechCache.mu.Unlock()
+
+		if jobDone != nil && jobRunning {
+			job.cancel()
+		}
+		for _, flight := range flights {
+			flight.cancel()
+		}
+		waitForDone := func(done <-chan struct{}) {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				<-done
+			}
+		}
+		if jobDone != nil {
+			waitForDone(jobDone)
+		}
+		for _, done := range flightDone {
+			waitForDone(done)
+		}
+
+		docIO := s.speechDocIO(docID)
+		docIO.Lock()
+		s.speechCache.mu.Lock()
+		if s.speechCache.cacheGen == nil {
+			s.speechCache.cacheGen = make(map[string]uint64)
+		}
+		s.speechCache.cacheGen[docID]++
+		if s.speechCache.jobs[docID] == job {
+			delete(s.speechCache.jobs, docID)
+		}
+		s.speechCache.mu.Unlock()
+
+		stats, _ := s.speechCacheStatsCtx(context.Background(), docID)
+		removedFiles, removedBytes := stats.validFiles+stats.residualFiles, stats.diskBytes
+		dir, err := s.speechCacheDirectory(docID, false)
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		} else if err == nil {
+			err = os.RemoveAll(dir)
+		}
+		docIO.Unlock()
+
+		s.speechCache.mu.Lock()
+		delete(s.speechCache.clearing, docID)
+		close(gate)
+		s.speechCache.mu.Unlock()
+		return removedFiles, removedBytes, err
+	}
+}

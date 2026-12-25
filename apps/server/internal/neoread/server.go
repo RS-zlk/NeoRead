@@ -72,31 +72,32 @@ type Server struct {
 	translationSubscribers map[string]map[chan translationEvent]struct{}
 	translationPreviews    map[translationPreviewKey]*TranslationBlock
 	// conversionMu guards conversionRuns, the image conversions in flight.
-	conversionMu           sync.Mutex
-	conversionRuns         map[string]map[*conversionRun]struct{}
-	processingMu           sync.Mutex
+	conversionMu   sync.Mutex
+	conversionRuns map[string]map[*conversionRun]struct{}
+	processingMu   sync.Mutex
 	// processingWakes counts wakeProcessing runs, so work that hit a provider
 	// rejection can tell whether the user changed a connection meanwhile.
-	processingWakes        atomic.Uint64
-	bookLayout             bookLayoutState
-	gpuAbsenceLogged       atomic.Bool
-	ocrDownload            ocrDownload
-	ocrProbes              ocrProbes
-	processingControlMu    sync.Mutex
-	activeProcessing       map[string]*documentTask
-	blockedProcessing      map[string]bool
-	modelMu                sync.Mutex
-	modelCache             map[string]modelCatalogEntry
-	modelLoads             map[string]*modelCatalogLoad
-	paperRefresh           paperRefreshState
-	paperTitleBackfill      atomic.Bool
-	scholarMu              sync.Mutex
-	scholar                *scholar.Client
-	journalRankMu          sync.Mutex
-	journalRankLast        time.Time
-	journalRankRequests    singleflight.Group
-	capabilityRecheckMu    sync.Mutex
-	capabilityRechecks     map[string]capabilityRecheck
+	processingWakes     atomic.Uint64
+	bookLayout          bookLayoutState
+	gpuAbsenceLogged    atomic.Bool
+	ocrDownload         ocrDownload
+	ocrProbes           ocrProbes
+	processingControlMu sync.Mutex
+	activeProcessing    map[string]*documentTask
+	blockedProcessing   map[string]bool
+	modelMu             sync.Mutex
+	modelCache          map[string]modelCatalogEntry
+	modelLoads          map[string]*modelCatalogLoad
+	paperRefresh        paperRefreshState
+	paperTitleBackfill  atomic.Bool
+	scholarMu           sync.Mutex
+	scholar             *scholar.Client
+	journalRankMu       sync.Mutex
+	journalRankLast     time.Time
+	journalRankRequests singleflight.Group
+	capabilityRecheckMu sync.Mutex
+	capabilityRechecks  map[string]capabilityRecheck
+	speechCache         speechCacheState
 }
 
 func NewServer(s *Store, token, web string) *Server { return &Server{Store: s, Token: token, Web: web} }
@@ -321,6 +322,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/speech/config", s.putSpeechConfig)
 	mux.HandleFunc("POST /api/speech/models", s.speechModels)
 	mux.HandleFunc("POST /api/speech", s.synthesizeSpeech)
+	mux.HandleFunc("GET /api/documents/{id}/speech/prefetch", s.getSpeechPrefetch)
+	mux.HandleFunc("POST /api/documents/{id}/speech/prefetch", s.startSpeechPrefetch)
+	mux.HandleFunc("DELETE /api/documents/{id}/speech/prefetch", s.cancelSpeechPrefetch)
+	mux.HandleFunc("POST /api/documents/{id}/speech/cache/check", s.checkSpeechCache)
+	mux.HandleFunc("DELETE /api/documents/{id}/speech/cache", s.clearSpeechCache)
 	mux.HandleFunc("GET /api/ocr", s.getOCR)
 	mux.HandleFunc("POST /api/ocr", s.updateOCR)
 	mux.HandleFunc("GET /api/gpu", s.getGPU)

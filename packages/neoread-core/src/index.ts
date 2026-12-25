@@ -548,9 +548,12 @@ export interface ReaderTheme {
   showSpeechButtons?: boolean;
   /** Preferred read-aloud playback speed. */
   speechRate?: number;
+  /** Preferred scope when pre-downloading read-aloud audio (defaults to "translation"). */
+  speechPrefetchScope?: SpeechPrefetchScope;
   /** Last continuous PDF read-aloud position per document, restored when reopened. */
   documentSpeechProgress?: Record<string, SpeechProgress>;
 }
+export type SpeechPrefetchScope = "translation" | "source" | "both";
 /** The text selection toolbar's tools, in toolbar order. */
 export const selectionTools = [
   "highlight",

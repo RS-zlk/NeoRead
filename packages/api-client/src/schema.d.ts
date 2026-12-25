@@ -3014,6 +3014,223 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/documents/{id}/speech/prefetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Read speech prefetch status and cached audio stats for a document */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Speech prefetch status */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechPrefetchStatus"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Start background speech pre-download for a document (max request body 4 MiB) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SpeechPrefetchInput"];
+                };
+            };
+            responses: {
+                /** @description Started speech prefetch status */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechPrefetchStatus"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /** Cancel running speech pre-download for a document */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Canceled speech prefetch status */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechPrefetchStatus"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/documents/{id}/speech/cache/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check which candidate speech texts are already cached on disk without calling upstream (max request body 4 MiB) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SpeechCacheCheckInput"];
+                };
+            };
+            responses: {
+                /** @description Local speech cache check summary */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechCacheCheckResult"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/documents/{id}/speech/cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancel any running speech prefetch and clear cached audio files for a document */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Cleared speech cache stats */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpeechCacheClearResult"];
+                    };
+                };
+                /** @description Error */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ocr": {
         parameters: {
             query?: never;
@@ -8408,6 +8625,53 @@ export interface components {
         SpeechInput: {
             text: string;
             revision: string;
+            documentId?: string;
+            bypassCache?: boolean;
+        };
+        /** @enum {string} */
+        SpeechPrefetchScope: "translation" | "source" | "both";
+        SpeechPrefetchInput: {
+            revision: string;
+            scope: components["schemas"]["SpeechPrefetchScope"];
+            texts: string[];
+        };
+        SpeechPrefetchStatus: {
+            documentId: string;
+            /** @enum {string} */
+            state: "idle" | "running" | "completed" | "failed" | "canceled";
+            scope?: components["schemas"]["SpeechPrefetchScope"];
+            total: number;
+            completed: number;
+            cached: number;
+            synthesized: number;
+            failed: number;
+            totalChars: number;
+            provider?: string;
+            model?: string;
+            voice?: string;
+            error?: string;
+            cacheFiles: number;
+            cacheBytes: number;
+            diskBytes?: number;
+            residualFiles?: number;
+        };
+        SpeechCacheCheckInput: {
+            revision: string;
+            texts: string[];
+        };
+        SpeechCacheCheckResult: {
+            total: number;
+            cached: number;
+            missing: number;
+            missingChars: number;
+            cacheFiles: number;
+            cacheBytes: number;
+            diskBytes?: number;
+            residualFiles?: number;
+        };
+        SpeechCacheClearResult: {
+            removedFiles: number;
+            removedBytes: number;
         };
         OCRStatus: {
             systemAvailable: boolean;
@@ -8520,6 +8784,7 @@ export interface components {
         };
         Error: {
             error: string;
+            code?: string;
         };
         EPUBExportEntry: {
             label: string;

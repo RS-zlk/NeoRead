@@ -83,7 +83,7 @@ func (s *Server) speechPath() string {
 	return filepath.Join(s.Store.Root, "speech-connection.json")
 }
 
-func (s *Server) readSpeechConfig(w http.ResponseWriter) (speechConnection, bool) {
+func (s *Server) loadSpeechConfigUnlocked() (speechConnection, error) {
 	var conn speechConnection
 	data, err := os.ReadFile(s.speechPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -92,9 +92,23 @@ func (s *Server) readSpeechConfig(w http.ResponseWriter) (speechConnection, bool
 		} else {
 			conn.Provider, conn.BaseURL, conn.Model = "fish", "https://api.fish.audio", "s3-pro"
 		}
-		return conn, true
+		return conn, nil
 	}
 	if err != nil || json.Unmarshal(data, &conn) != nil || conn.Revision == "" {
+		return speechConnection{}, errors.New("无法读取朗读设置")
+	}
+	return conn, nil
+}
+
+func (s *Server) loadSpeechConfig() (speechConnection, error) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	return s.loadSpeechConfigUnlocked()
+}
+
+func (s *Server) readSpeechConfig(w http.ResponseWriter) (speechConnection, bool) {
+	conn, err := s.loadSpeechConfigUnlocked()
+	if err != nil {
 		fail(w, 500, "无法读取朗读设置")
 		return speechConnection{}, false
 	}
@@ -222,16 +236,18 @@ func (s *Server) putSpeechConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.configMu.Lock()
-	defer s.configMu.Unlock()
 	if r.Context().Err() != nil {
+		s.configMu.Unlock()
 		return
 	}
 	old, ok := s.readSpeechConfig(w)
 	if !ok {
+		s.configMu.Unlock()
 		return
 	}
 	if old.Revision != input.Revision {
-		fail(w, 409, "朗读设置已更改，请重新打开")
+		s.configMu.Unlock()
+		failWithCode(w, 409, "朗读设置已更改，请重新打开", "speech_config_conflict")
 		return
 	}
 	if old.Profiles == nil {
@@ -244,16 +260,23 @@ func (s *Server) putSpeechConfig(w http.ResponseWriter, r *http.Request) {
 	delete(old.Profiles, input.Provider)
 	conn := speechConnection{speechProfile: speechProfile{speechConfig: input.speechConfig}, Profiles: old.Profiles}
 	if !conn.setKey(w, input.Key, previous.Key) {
+		s.configMu.Unlock()
 		return
 	}
 	conn.remember(previous, input.VoiceName)
-	if old.Revision == "" || old.speechConfig != conn.speechConfig || old.Key != conn.Key {
+	revisionChanged := old.Revision == "" || old.speechConfig != conn.speechConfig || old.Key != conn.Key
+	if revisionChanged {
 		conn.Revision = id()
 	}
 	data, err := json.Marshal(conn)
 	if err != nil || atomicFile(s.speechPath(), data) != nil {
+		s.configMu.Unlock()
 		fail(w, 500, "无法保存朗读设置")
 		return
+	}
+	s.configMu.Unlock()
+	if revisionChanged {
+		s.cancelSpeechPrefetchesOnConfigChange(conn.Revision)
 	}
 	conn.respond(w)
 }
@@ -308,6 +331,8 @@ func (conn speechConnection) request(ctx context.Context, text string) (*http.Re
 
 const maxSpeechAudio = 12 << 20
 
+var speechSynthTimeout = 45 * time.Second
+
 func speechLanguage(text string) string {
 	if strings.ContainsFunc(text, func(char rune) bool { return unicode.Is(unicode.Han, char) }) {
 		return "zh"
@@ -315,12 +340,113 @@ func speechLanguage(text string) string {
 	return "en"
 }
 
+type speechSynthResult struct {
+	audio          []byte
+	mediaType      string
+	httpStatus     int
+	upstreamStatus int
+	reason         string
+	message        string
+	canceled       bool
+}
+
+func (conn speechConnection) synthesize(parent context.Context, text string) speechSynthResult {
+	ctx, cancel := context.WithTimeout(parent, speechSynthTimeout)
+	defer cancel()
+	var audio []byte
+	var response *http.Response
+	var err error
+	if conn.system() {
+		audio, err = systemSpeech(ctx, conn.Voice, text)
+	} else {
+		req, requestErr := conn.request(ctx, text)
+		if requestErr != nil {
+			return speechSynthResult{httpStatus: 400, reason: "invalid_endpoint", message: "朗读地址无效"}
+		}
+		response, err = speechClient.Do(req)
+	}
+	mediaType := "audio/mpeg"
+	upstreamStatus := 0
+	var expectedLength int64 = -1
+	if response != nil && err == nil {
+		defer response.Body.Close()
+		upstreamStatus = response.StatusCode
+		expectedLength = response.ContentLength
+		if upstreamStatus != http.StatusOK {
+			switch upstreamStatus {
+			case 401, 403:
+				return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "upstream_status", message: "朗读服务拒绝访问，请检查 API Key 和模型权限"}
+			case 429:
+				return speechSynthResult{httpStatus: 429, upstreamStatus: upstreamStatus, reason: "upstream_status", message: "朗读服务限流或额度不足"}
+			default:
+				return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "upstream_status", message: "朗读请求失败，请检查地址、模型和音色"}
+			}
+		}
+		kind, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		if !strings.HasPrefix(kind, "audio/") && kind != "application/octet-stream" {
+			return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "content_type", message: "朗读服务未返回音频"}
+		}
+		if kind == "audio/wav" || kind == "audio/x-wav" || kind == "audio/wave" {
+			mediaType = "audio/wav"
+		}
+		audio, err = io.ReadAll(io.LimitReader(response.Body, maxSpeechAudio+1))
+	}
+	if err != nil {
+		switch {
+		case errors.Is(parent.Err(), context.Canceled):
+			return speechSynthResult{upstreamStatus: upstreamStatus, reason: "canceled", canceled: true}
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return speechSynthResult{httpStatus: 504, upstreamStatus: upstreamStatus, reason: "timeout", message: "朗读服务超时"}
+		case conn.Provider == "windows":
+			return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "system_voice", message: "Windows 系统语音合成失败，请检查是否已安装所选音色，或将音色名称留空"}
+		case conn.Provider == "macos":
+			return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "system_voice", message: "系统语音合成失败，请检查 macOS 是否已安装所选音色"}
+		default:
+			return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "network", message: "无法连接朗读服务，请检查网络和地址"}
+		}
+	}
+	if len(audio) == 0 || len(audio) > maxSpeechAudio {
+		return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "audio_size", message: "朗读音频为空或过大"}
+	}
+	if expectedLength > 0 && int64(len(audio)) < expectedLength {
+		return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "truncated_audio", message: "朗读音频传输不完整"}
+	}
+	if len(audio) > 12 && string(audio[:4]) == "RIFF" && string(audio[8:12]) == "WAVE" {
+		mediaType = "audio/wav"
+	} else if mediaType == "audio/wav" || (len(audio) == 12 && string(audio[:4]) == "RIFF" && string(audio[8:12]) == "WAVE") {
+		return speechSynthResult{httpStatus: 502, upstreamStatus: upstreamStatus, reason: "invalid_audio", message: "朗读音频格式无效"}
+	}
+	return speechSynthResult{audio: audio, mediaType: mediaType, upstreamStatus: upstreamStatus, reason: "success"}
+}
+
 func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Revision string `json:"revision"`
-		Text     string `json:"text"`
+		Revision    string          `json:"revision"`
+		Text        string          `json:"text"`
+		DocumentID  json.RawMessage `json:"documentId,omitempty"`
+		BypassCache json.RawMessage `json:"bypassCache,omitempty"`
 	}
-	if !decode(w, r, &input) {
+	if !decodeWithLimit(w, r, &input, 1<<20) {
+		return
+	}
+	var docID string
+	if len(input.DocumentID) > 0 {
+		if json.Unmarshal(input.DocumentID, &docID) != nil || !safeSpeechDocumentID(docID) {
+			fail(w, 400, "无效的文档编号")
+			return
+		}
+	}
+	var bypassCache bool
+	if len(input.BypassCache) > 0 {
+		var parsed *bool
+		if json.Unmarshal(input.BypassCache, &parsed) != nil || parsed == nil {
+			fail(w, 400, "无效的请求内容")
+			return
+		}
+		bypassCache = *parsed
+	}
+	if utf8.RuneCountInString(input.Text) > 1000 {
+		fail(w, 400, "朗读文本为空或过长")
 		return
 	}
 	input.Text = strings.TrimSpace(input.Text)
@@ -333,96 +459,86 @@ func (s *Server) synthesizeSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !conn.valid() || conn.Revision == "" || conn.Revision != input.Revision {
-		fail(w, 409, "请重新打开并确认朗读设置")
+		failWithCode(w, 409, "请重新打开并确认朗读设置", "speech_config_conflict")
 		return
 	}
 	if !conn.ready(w) {
 		return
 	}
+	ctx := r.Context()
+	if docID != "" {
+		var doneTask func()
+		var status int
+		var msg, code string
+		ctx, doneTask, status, msg, code = s.beginSpeechDocumentTask(r.Context(), docID)
+		if status != 0 {
+			failWithCode(w, status, msg, code)
+			return
+		}
+		defer doneTask()
+	}
 	started := time.Now()
 	rid := requestID(r.Context())
 	s.diagnosticEvent(slog.LevelInfo, "speech.start", "requestId", rid, "provider", conn.Provider)
-	status, reason := 0, "network"
+	status, reason, cached := 0, "network", false
 	defer func() {
 		level := slog.LevelError
 		if reason == "success" || reason == "canceled" {
 			level = slog.LevelInfo
 		}
-		s.diagnosticEvent(level, "speech.finish", "requestId", rid, "provider", conn.Provider, "upstreamStatus", status, "reasonCode", reason, "durationMs", time.Since(started).Milliseconds())
+		s.diagnosticEvent(level, "speech.finish", "requestId", rid, "provider", conn.Provider, "upstreamStatus", status, "reasonCode", reason, "cached", cached, "durationMs", time.Since(started).Milliseconds())
 	}()
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
-	defer cancel()
-	var audio []byte
-	var response *http.Response
-	var err error
-	if conn.system() {
-		audio, err = systemSpeech(ctx, conn.Voice, input.Text)
+	var res speechSynthResult
+	var writeErr error
+	if docID != "" {
+		res, cached, writeErr = s.synthesizeCachedSpeech(ctx, docID, conn, input.Text, bypassCache)
+		if writeErr != nil && !errors.Is(writeErr, errSpeechCacheClearing) && !errors.Is(writeErr, errSpeechDocumentUnavailable) {
+			s.diagnosticEvent(slog.LevelWarn, "speech.cache.write_failed", "requestId", rid, "documentId", docID, "provider", conn.Provider)
+		}
 	} else {
-		req, requestErr := conn.request(ctx, input.Text)
-		if requestErr != nil {
-			reason = "invalid_endpoint"
-			fail(w, 400, "朗读地址无效")
-			return
-		}
-		response, err = speechClient.Do(req)
+		res = conn.synthesize(ctx, input.Text)
 	}
-	mediaType := "audio/mpeg"
-	if response != nil && err == nil {
-		defer response.Body.Close()
-		status = response.StatusCode
-		if status != http.StatusOK {
-			reason = "upstream_status"
-			switch status {
-			case 401, 403:
-				fail(w, 502, "朗读服务拒绝访问，请检查 API Key 和模型权限")
-			case 429:
-				fail(w, 429, "朗读服务限流或额度不足")
-			default:
-				fail(w, 502, "朗读请求失败，请检查地址、模型和音色")
+	status = res.upstreamStatus
+	reason = res.reason
+	if errors.Is(writeErr, errSpeechCacheClearing) {
+		reason = "cache_clearing"
+		failWithCode(w, 409, "语音缓存正在清理，请重试", "speech_cache_clearing")
+		return
+	}
+	if errors.Is(writeErr, errSpeechDocumentUnavailable) {
+		if r.Context().Err() == nil {
+			reason = "document_unavailable"
+			failWithCode(w, 409, "文档不可用", "document_unavailable")
+		}
+		return
+	}
+	if res.canceled {
+		if r.Context().Err() == nil {
+			if ctx.Err() != nil {
+				reason = "document_unavailable"
+				failWithCode(w, 409, "文档不可用", "document_unavailable")
+			} else {
+				reason = "interrupted"
+				failWithCode(w, 409, "朗读请求已中断，请重试", "speech_interrupted")
 			}
-			return
-		}
-		kind, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
-		if !strings.HasPrefix(kind, "audio/") && kind != "application/octet-stream" {
-			reason = "content_type"
-			fail(w, 502, "朗读服务未返回音频")
-			return
-		}
-		if kind == "audio/wav" || kind == "audio/x-wav" || kind == "audio/wave" {
-			mediaType = "audio/wav"
-		}
-		audio, err = io.ReadAll(io.LimitReader(response.Body, maxSpeechAudio+1))
-	}
-	if err != nil {
-		switch {
-		case r.Context().Err() != nil:
-			reason = "canceled"
-		case errors.Is(err, context.DeadlineExceeded):
-			reason = "timeout"
-			fail(w, 504, "朗读服务超时")
-		case conn.Provider == "windows":
-			reason = "system_voice"
-			fail(w, 502, "Windows 系统语音合成失败，请检查是否已安装所选音色，或将音色名称留空")
-		case conn.Provider == "macos":
-			reason = "system_voice"
-			fail(w, 502, "系统语音合成失败，请检查 macOS 是否已安装所选音色")
-		default:
-			fail(w, 502, "无法连接朗读服务，请检查网络和地址")
 		}
 		return
 	}
-	if len(audio) == 0 || len(audio) > maxSpeechAudio {
-		reason = "audio_size"
-		fail(w, 502, "朗读音频为空或过大")
+	if res.httpStatus != 0 {
+		fail(w, res.httpStatus, res.message)
 		return
-	}
-	if len(audio) >= 12 && string(audio[:4]) == "RIFF" && string(audio[8:12]) == "WAVE" {
-		mediaType = "audio/wav"
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", mediaType)
+	w.Header().Set("Content-Type", res.mediaType)
+	if docID != "" {
+		if cached {
+			w.Header().Set("X-NeoRead-Speech-Cache", "hit")
+		} else {
+			w.Header().Set("X-NeoRead-Speech-Cache", "miss")
+		}
+	}
 	reason = "success"
-	if _, err := w.Write(audio); err != nil {
+	if _, err := w.Write(res.audio); err != nil {
 		reason = "delivery"
 	}
 }
