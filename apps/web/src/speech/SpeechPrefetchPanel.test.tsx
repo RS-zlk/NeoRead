@@ -204,7 +204,8 @@ it("disables download when everything is cached and clears cache cleanly", async
   );
   await act(async () => Promise.resolve());
 
-  expect(host.textContent).toContain("全部 1 句已缓存");
+  expect(host.textContent).toContain("已全部缓存");
+  expect(host.textContent).toContain("1 / 1");
   expect(host.textContent).toContain("已缓存 3 句 · 3.0 KB");
   const doneBtn = findButton("已全部缓存")!;
   expect(doneBtn.disabled).toBe(true);
@@ -515,7 +516,8 @@ it("reports trailing unparsed pages and unknown total pages honestly, and shows 
     ),
   );
   await act(async () => Promise.resolve());
-  expect(host.textContent).toContain("当前已解析部分 2 句已缓存");
+  expect(host.textContent).toContain("已解析部分已缓存");
+  expect(host.textContent).toContain("2 / 2");
   expect(host.textContent).toContain("检测到 9 页未解析");
   expect(findButton("已解析部分已缓存")?.disabled).toBe(true);
 
@@ -633,7 +635,8 @@ it("reports trailing unparsed pages and unknown total pages honestly, and shows 
   expect(findButton("清空缓存")?.disabled).toBe(true);
 });
 
-it("shows loopback forwarding notice and loads OpenAI-compatible server voices without overwriting user voice", async () => {
+it("renders compact progress bar without noisy filler text and supports per-voice audition without saving", async () => {
+  const clips = mockClips();
   const qwenConfig: SpeechConfig = {
     provider: "openai",
     baseUrl: "http://127.0.0.1:8000/v1",
@@ -648,10 +651,22 @@ it("shows loopback forwarding notice and loads OpenAI-compatible server voices w
   vi.spyOn(api, "speechVoices").mockResolvedValue({
     voices: [
       { id: "Vivian", name: "Vivian" },
-      { id: "Serena", name: "Serena" },
+      { id: "Ryan", name: "Ryan" },
     ],
   });
+  const saveSpy = vi.spyOn(api, "saveSpeechConfig");
+  const previewSpy = vi
+    .spyOn(api, "previewSpeech")
+    .mockResolvedValue(new Blob(["ID3-preview"]));
   vi.mocked(api.speechConfig).mockResolvedValue(qwenConfig);
+  vi.mocked(api.checkSpeechCache).mockResolvedValue({
+    total: 10,
+    cached: 4,
+    missing: 6,
+    missingChars: 120,
+    cacheFiles: 4,
+    cacheBytes: 4096,
+  });
 
   await act(async () =>
     root.render(
@@ -664,23 +679,61 @@ it("shows loopback forwarding notice and loads OpenAI-compatible server voices w
   );
   await act(async () => Promise.resolve());
 
-  expect(host.textContent).toContain("请求经本机地址转发，计费取决于上游服务");
+  // Compact progress bar without verbose billing/forwarding/label filler.
+  const bar = host.querySelector("[data-speech-coverage-bar]")!;
+  expect(bar.textContent).toContain("4 / 10");
+  expect(bar.textContent).toContain("待下载 6 句");
+  expect(bar.textContent).toContain("约 120 字");
+  expect(host.textContent).not.toContain("请求经本机地址转发");
   expect(host.textContent).not.toContain("可能产生费用");
 
+  // Open inline settings -> open server voices popover -> audition Ryan without saving!
   await act(async () => findButton("朗读设置")!.click());
   await act(async () => Promise.resolve());
-  expect(api.speechVoices).toHaveBeenCalledWith(
-    expect.objectContaining({
+  expect(host.textContent).not.toContain("请求经本机地址转发");
+
+  const voicesTrigger = host.querySelector<HTMLButtonElement>(
+    '[aria-label="服务音色"]',
+  )!;
+  expect(voicesTrigger).not.toBeNull();
+  await act(async () => voicesTrigger.click());
+  await act(async () => Promise.resolve());
+
+  const previewRyanBtn = findButton("试听 Ryan")!;
+  expect(previewRyanBtn).toBeDefined();
+  await act(async () => previewRyanBtn.click());
+  await act(async () => Promise.resolve());
+
+  expect(previewSpy).toHaveBeenCalledWith(
+    {
       provider: "openai",
       baseUrl: "http://127.0.0.1:8000/v1",
-    }),
+      model: "qwen3-tts-0.6b",
+      voice: "Ryan",
+      revision: "rev-qwen",
+      text: "Hello, this is a voice preview.",
+    },
     expect.any(AbortSignal),
   );
-  expect(host.querySelector('[aria-label="服务音色"]')).not.toBeNull();
+  expect(saveSpy).not.toHaveBeenCalled();
+  expect(clips).toHaveLength(1);
+  // Popover stays open so user can audition more voices, and clicking stop halts audio.
+  expect(findButton("停止试听 Ryan")).toBeDefined();
+  await act(async () => findButton("停止试听 Ryan")!.click());
+  expect(clips[0].paused).toBe(true);
+
+  // Clicking the voice row selects Ryan into the input; inline preview button auditions it too.
+  const ryanOption = [...document.querySelectorAll('[role="option"]')].find(
+    (el) => el.textContent?.trim() === "Ryan",
+  ) as HTMLElement;
+  await act(async () => ryanOption.click());
   expect(
     host.querySelector<HTMLInputElement>('input[aria-label="音色 ID"]')?.value,
-  ).toBe("Vivian");
-  expect(host.textContent).toContain("请求经本机地址转发，计费取决于上游服务。");
+  ).toBe("Ryan");
+  await act(async () => findButton("试听当前音色")!.click());
+  await act(async () => Promise.resolve());
+  expect(previewSpy).toHaveBeenCalledTimes(2);
+  expect(saveSpy).not.toHaveBeenCalled();
 });
 
 it("keeps ReadAloud and reopened panel consistent across rapid close/reopen with out-of-order responses", async () => {

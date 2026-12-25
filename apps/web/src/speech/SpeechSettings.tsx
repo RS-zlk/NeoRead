@@ -1,8 +1,25 @@
-import { useState } from "react";
-import { RefreshCw } from "lucide-react";
-import type { SpeechConfig, SpeechOption, SpeechUpdate } from "@neoread/api";
+import { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  LoaderCircle,
+  RefreshCw,
+  Square,
+  Volume2,
+} from "lucide-react";
+import {
+  api,
+  type SpeechConfig,
+  type SpeechOption,
+  type SpeechUpdate,
+} from "@neoread/api";
 import { Button } from "@neoread/ui/components/button";
 import { Input } from "@neoread/ui/components/input";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@neoread/ui/components/popover";
 import {
   Select,
   SelectContent,
@@ -13,16 +30,35 @@ import {
 import { t } from "../i18n";
 import {
   endpoint,
-  isLoopbackSpeechURL,
   localSpeech,
   nativeProvider,
   providers,
+  requiresKey,
   systemSpeech,
   useSpeechModels,
   useSpeechVoices,
   type Provider,
   type Draft,
 } from "./providers";
+
+function previewSampleText(voiceId: string) {
+  const id = voiceId.trim();
+  if (
+    /^(Ryan|Aiden|Samantha|Daniel|Alex|Karen|Moira|Tessa|alloy|ash|ballad|coral|echo|fable|nova|onyx|sage|shimmer|verse)$/i.test(
+      id,
+    ) ||
+    /^[ab][fm]_/i.test(id)
+  ) {
+    return "Hello, this is a voice preview.";
+  }
+  if (/^Ono_Anna$/i.test(id) || /^j[fm]_/i.test(id)) {
+    return "こんにちは、音声の試聴です。";
+  }
+  if (/^Sohee$/i.test(id)) {
+    return "안녕하세요, 음성 미리듣기입니다.";
+  }
+  return t("你好，这是朗读试听。");
+}
 
 function SpeechSelect({
   label,
@@ -101,6 +137,16 @@ export function SpeechSettings({
   );
   const [confirmed, setConfirmed] = useState(true);
   const [manual, setManual] = useState(false);
+  const [voicesOpen, setVoicesOpen] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    target: string;
+    status: "loading" | "playing";
+  } | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const previewRunRef = useRef(0);
   const { provider, voice, baseUrl, key } = draft;
   const system = systemSpeech(provider);
   const local = localSpeech(provider);
@@ -124,12 +170,93 @@ export function SpeechSettings({
     loading: voicesLoading,
     refresh: refreshVoices,
   } = useSpeechVoices(draft, keepKey, confirmed);
-  const loopbackEndpoint = !system && !local && isLoopbackSpeechURL(baseUrl);
+  const stopPreview = () => {
+    previewRunRef.current++;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    if (previewAudioRef.current) {
+      previewAudioRef.current.onended = previewAudioRef.current.onerror = null;
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewState(null);
+  };
+  useEffect(() => stopPreview, [provider, baseUrl, model]);
+  useEffect(() => () => stopPreview(), []);
+  const hasUsableKey =
+    !requiresKey(provider, endpoint(baseUrl)) ||
+    !!(key === undefined ? keepKey : key.trim());
+  const canPreviewVoice = (candidateVoice: string) =>
+    typeof api.previewSpeech === "function" &&
+    !saving &&
+    hasUsableKey &&
+    (system || !!endpoint(baseUrl)) &&
+    (!required || !!candidateVoice.trim()) &&
+    (options.length === 0 || !!model.trim()) &&
+    !(loading && draft.model === undefined);
+  const auditionVoice = async (target: string, candidateVoice: string) => {
+    if (previewState?.target === target) {
+      stopPreview();
+      return;
+    }
+    if (!canPreviewVoice(candidateVoice)) return;
+    stopPreview();
+    setPreviewError("");
+    const run = ++previewRunRef.current;
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    setPreviewState({ target, status: "loading" });
+    try {
+      const payload = {
+        provider,
+        baseUrl: endpoint(baseUrl),
+        model: model.trim(),
+        voice: candidateVoice.trim(),
+        revision: draft.revision,
+        ...(key !== undefined ? { key } : {}),
+        text: previewSampleText(candidateVoice),
+      };
+      const blob = await api.previewSpeech(payload, controller.signal);
+      if (run !== previewRunRef.current || controller.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio();
+      previewUrlRef.current = url;
+      previewAudioRef.current = audio;
+      audio.onended = () => {
+        if (run === previewRunRef.current) stopPreview();
+      };
+      audio.onerror = () => {
+        if (run !== previewRunRef.current) return;
+        stopPreview();
+        setPreviewError(t("无法播放试听音频，请检查服务和音频格式"));
+      };
+      audio.src = url;
+      await audio.play();
+      if (run !== previewRunRef.current) {
+        audio.pause();
+        return;
+      }
+      setPreviewState({ target, status: "playing" });
+    } catch (cause) {
+      if (run !== previewRunRef.current || controller.signal.aborted) return;
+      stopPreview();
+      setPreviewError(
+        cause instanceof Error
+          ? cause.message
+          : t("试听失败，请检查朗读服务与音色"),
+      );
+    }
+  };
   const invalid =
     (required && !voice.trim()) ||
     (options.length > 0 && !model.trim()) ||
     (loading && draft.model === undefined);
   const save = (preview: boolean) => {
+    stopPreview();
     const next: SpeechUpdate = { ...draft, model };
     if (draft.voiceName === undefined) delete next.voiceName;
     onSave(next, preview);
@@ -285,16 +412,100 @@ export function SpeechSettings({
           )}
         </div>
         {!!serviceVoices.length && (
-          <SpeechSelect
-            label={t("服务音色")}
-            value={
-              serviceVoices.some((item) => item.id === voice.trim())
-                ? voice.trim()
-                : undefined
-            }
-            options={serviceVoices}
-            onChange={selectVoice}
-          />
+          <Popover open={voicesOpen} onOpenChange={setVoicesOpen}>
+            <PopoverTrigger
+              render={
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-label={t("服务音色")}
+                  className="w-full min-w-0 justify-between font-normal"
+                />
+              }
+            >
+              <span className="truncate">
+                {serviceVoices.find((item) => item.id === voice.trim())?.name ||
+                  serviceVoices.find((item) => item.id === voice.trim())?.id ||
+                  t("选择服务音色（{{count}} 个，支持逐个试听）", {
+                    count: serviceVoices.length,
+                  })}
+              </span>
+              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              className="max-h-60 w-72 max-w-[calc(100vw-2rem)] overflow-y-auto p-1 [-webkit-app-region:no-drag]"
+            >
+              <div className="space-y-0.5" role="listbox" aria-label={t("服务音色列表")}>
+                {serviceVoices.map((option) => {
+                  const selected = option.id === voice.trim();
+                  const targetKey = `voice:${option.id}`;
+                  const itemPreview =
+                    previewState?.target === targetKey
+                      ? previewState.status
+                      : null;
+                  const label = option.name || option.id;
+                  return (
+                    <div
+                      key={option.id}
+                      className="flex items-center gap-1 rounded-sm pr-0.5 hover:bg-accent/70"
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1.5 text-left text-xs"
+                        onClick={() => {
+                          selectVoice(option.id);
+                          setVoicesOpen(false);
+                        }}
+                      >
+                        <Check
+                          className={
+                            selected
+                              ? "size-3.5 shrink-0 text-primary"
+                              : "size-3.5 shrink-0 opacity-0"
+                          }
+                        />
+                        <span className="truncate" title={option.id}>
+                          {label}
+                        </span>
+                      </button>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant={itemPreview ? "secondary" : "ghost"}
+                        disabled={!canPreviewVoice(option.id)}
+                        aria-label={
+                          itemPreview
+                            ? t("停止试听 {{voice}}", { voice: label })
+                            : t("试听 {{voice}}", { voice: label })
+                        }
+                        title={
+                          itemPreview
+                            ? t("停止试听")
+                            : t("试听 {{voice}}", { voice: label })
+                        }
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void auditionVoice(targetKey, option.id);
+                        }}
+                      >
+                        {itemPreview === "loading" ? (
+                          <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
+                        ) : itemPreview === "playing" ? (
+                          <Square className="size-3" />
+                        ) : (
+                          <Volume2 className="size-3.5" />
+                        )}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            </PopoverContent>
+          </Popover>
         )}
         <div className="flex gap-1.5">
           <Input
@@ -312,6 +523,34 @@ export function SpeechSettings({
             }
             onChange={(event) => selectVoice(event.target.value)}
           />
+          <Button
+            type="button"
+            size="icon-sm"
+            variant={previewState?.target === "current" ? "secondary" : "outline"}
+            className="shrink-0"
+            disabled={!canPreviewVoice(voice)}
+            aria-label={
+              previewState?.target === "current"
+                ? t("停止试听当前音色")
+                : t("试听当前音色")
+            }
+            title={
+              previewState?.target === "current"
+                ? t("停止试听")
+                : t("不保存配置，直接试听当前音色")
+            }
+            onClick={() => void auditionVoice("current", voice)}
+          >
+            {previewState?.target === "current" &&
+            previewState.status === "loading" ? (
+              <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
+            ) : previewState?.target === "current" &&
+              previewState.status === "playing" ? (
+              <Square className="size-3" />
+            ) : (
+              <Volume2 className="size-3.5" />
+            )}
+          </Button>
           {!!recent?.length && (
             <SpeechSelect
               label={t("最近使用")}
@@ -320,6 +559,11 @@ export function SpeechSettings({
             />
           )}
         </div>
+        {previewError && (
+          <p role="alert" className="text-xs text-destructive">
+            {previewError}
+          </p>
+        )}
         {voice.trim() && (
           <Input
             aria-label={t("音色备注（可选）")}
@@ -331,21 +575,6 @@ export function SpeechSettings({
           />
         )}
       </div>
-      <p className="text-xs text-muted-foreground">
-        {provider === "windows"
-          ? t(
-              "留空自动选择中英文音色，也可填写已安装的音色全名，如 Microsoft Huihui Desktop。",
-            )
-          : provider === "macos"
-            ? t("使用本机已安装的音色，如 Tingting 或 Samantha，无需密钥。")
-            : local
-              ? t("请先在本机启动语音服务，文字只发送到本机地址。")
-              : loopbackEndpoint
-                ? t("请求经本机地址转发，计费取决于上游服务。")
-                : t(
-                    "密钥保存在本机书库。试听和朗读会向此地址发送文字，可能产生费用。",
-                  )}
-      </p>
       {playing && (
         <p className="text-xs text-muted-foreground">
           {t("保存后，换音色从下一句生效；换服务、地址或模型会停止朗读。")}
@@ -357,7 +586,14 @@ export function SpeechSettings({
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-1">
-        <Button size="sm" variant="ghost" onClick={onCancel}>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            stopPreview();
+            onCancel();
+          }}
+        >
           {t("取消")}
         </Button>
         <Button

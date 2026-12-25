@@ -489,10 +489,8 @@ export function SpeechCacheManagerDialog({
               </TabsList>
             </Tabs>
           </div>
-          <DialogDescription className="text-xs">
-            {tab === "cache"
-              ? t("仅手动删除本机语音缓存；不会因切换音色、移入回收站或启动应用而自动清理。")
-              : t("配置朗读服务与默认预下载范围，更改后立即同步到已打开的阅读标签页。")}
+          <DialogDescription className="sr-only">
+            {t("管理本机语音缓存与朗读设置")}
           </DialogDescription>
         </DialogHeader>
 
@@ -940,15 +938,10 @@ export function SpeechCacheManagerDialog({
           </div>
         ) : (
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1 text-xs">
-            <div className="flex items-center justify-between gap-4 rounded-md border border-border/70 bg-muted/20 px-3 py-2.5 text-sm">
-              <div className="space-y-0.5">
-                <span id="manager-prefetch-scope-label" className="text-xs font-medium">
-                  {t("语音预下载默认范围")}
-                </span>
-                <p className="text-xs text-muted-foreground">
-                  {t("预下载语音默认只保留到你手动删除，或随论文彻底删除一并清除。")}
-                </p>
-              </div>
+            <div className="flex items-center justify-between gap-4 rounded-md border border-border/70 bg-muted/20 px-3 py-2 text-sm">
+              <span id="manager-prefetch-scope-label" className="text-xs font-medium">
+                {t("语音预下载默认范围")}
+              </span>
               <Select
                 value={normalizeSpeechPrefetchScope(theme.speechPrefetchScope)}
                 onValueChange={(value) =>

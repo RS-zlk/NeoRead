@@ -52,12 +52,7 @@ import {
   resolveDocumentSpeechReflow,
   type CollectedSpeechTexts,
 } from "./prefetch";
-import {
-  isLoopbackSpeechURL,
-  localSpeech,
-  needsSpeechSetup,
-  providers,
-} from "./providers";
+import { needsSpeechSetup, providers } from "./providers";
 import { SpeechSettings } from "./SpeechSettings";
 
 export function speechPrefetchScopeLabel(scope: SpeechPrefetchScope) {
@@ -637,6 +632,7 @@ export function SpeechPrefetchPanel({
     !!activeConfig.revision &&
     estimateSpeechPayloadBytes(activeConfig.revision, collected!.texts, scope) >
       maxSpeechPrefetchBytes;
+  const checkedTotal = check?.total ?? totalTexts;
   const missingCount = check ? check.missing : totalTexts;
   const cachedInScope = check ? check.cached : 0;
   const missingChars = check ? check.missingChars : (collected?.totalChars ?? 0);
@@ -653,33 +649,34 @@ export function SpeechPrefetchPanel({
     status && status.total > 0
       ? Math.min(100, Math.round((status.completed / status.total) * 100))
       : 0;
+  const cachedPct =
+    checkedTotal > 0
+      ? Math.min(100, Math.round((cachedInScope / checkedTotal) * 100))
+      : 0;
   const runningScope = status?.scope ?? scope;
 
   return (
-    <div className="flex min-w-0 flex-col gap-3 text-xs">
-      <div className="grid gap-1">
-        <span className="text-muted-foreground">{t("预下载范围")}</span>
-        <Select
-          value={isRunning ? runningScope : scope}
-          disabled={isRunning || !!busyAction}
-          onValueChange={(value) => {
-            if (!value) return;
-            const next = normalizeSpeechPrefetchScope(value);
-            onScopeChange?.(next);
-          }}
-        >
-          <SelectTrigger aria-label={t("预下载范围")} className="w-full min-w-0">
-            <SelectValue>
-              {speechPrefetchScopeLabel(isRunning ? runningScope : scope)}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent align="start" alignItemWithTrigger={false}>
-            <SelectItem value="translation">{t("译文（默认）")}</SelectItem>
-            <SelectItem value="source">{t("原文")}</SelectItem>
-            <SelectItem value="both">{t("原文 + 译文")}</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
+    <div className="flex min-w-0 flex-col gap-2.5 text-xs">
+      <Select
+        value={isRunning ? runningScope : scope}
+        disabled={isRunning || !!busyAction}
+        onValueChange={(value) => {
+          if (!value) return;
+          const next = normalizeSpeechPrefetchScope(value);
+          onScopeChange?.(next);
+        }}
+      >
+        <SelectTrigger aria-label={t("预下载范围")} className="w-full min-w-0">
+          <SelectValue>
+            {speechPrefetchScopeLabel(isRunning ? runningScope : scope)}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent align="start" alignItemWithTrigger={false}>
+          <SelectItem value="translation">{t("译文（默认）")}</SelectItem>
+          <SelectItem value="source">{t("原文")}</SelectItem>
+          <SelectItem value="both">{t("原文 + 译文")}</SelectItem>
+        </SelectContent>
+      </Select>
 
       <div className="flex items-center justify-between gap-2 text-muted-foreground">
         <span className="truncate" title={voiceSummary(activeConfig)}>
@@ -702,36 +699,41 @@ export function SpeechPrefetchPanel({
       </div>
 
       {isRunning && status ? (
-        <div className="space-y-2 rounded-md border border-border/70 bg-muted/30 p-2.5">
+        <div className="space-y-2 rounded-md border border-border/70 bg-muted/25 p-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5 font-medium">
+            <span className="flex items-center gap-1.5 font-medium text-foreground">
               <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
               {t("正在预下载…")}
             </span>
-            <span className="tabular-nums text-muted-foreground">
+            <span className="font-medium tabular-nums text-foreground">
               {status.completed} / {status.total}
             </span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          <div
+            className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+            role="progressbar"
+            aria-label={t("预下载进度")}
+            aria-valuemin={0}
+            aria-valuemax={status.total}
+            aria-valuenow={status.completed}
+          >
             <div
               className="h-full rounded-full bg-primary transition-[width] duration-200"
               style={{ width: `${progressPct}%` }}
             />
           </div>
-          <p className="text-muted-foreground">
-            {status.cached > 0
-              ? t("已新合成 {{synthesized}} 句，复用缓存 {{cached}} 句。切换标签页或关闭面板不会中断。", {
-                  synthesized: status.synthesized,
-                  cached: status.cached,
-                })
-              : t("后台下载中，切换标签页或关闭面板不会中断。")}
-          </p>
+          {status.cached > 0 && (
+            <div className="flex items-center justify-between text-muted-foreground tabular-nums">
+              <span>{t("新合成 {{count}} 句", { count: status.synthesized })}</span>
+              <span>{t("复用 {{count}} 句", { count: status.cached })}</span>
+            </div>
+          )}
         </div>
       ) : (
-        <div className="space-y-1.5 rounded-md border border-border/70 bg-muted/20 p-2.5">
+        <div className="space-y-2 rounded-md border border-border/70 bg-muted/20 p-2.5">
           {setupNeeded ? (
             <p className="text-muted-foreground">
-              {t("请先在朗读设置中配置服务与 API Key，再开始预下载。")}
+              {t("请先完成朗读服务配置。")}
             </p>
           ) : inspecting ? (
             <p role="status" className="flex items-center gap-1.5 text-muted-foreground">
@@ -761,40 +763,47 @@ export function SpeechPrefetchPanel({
                   : t("暂无已完成的译文，请等待翻译完成或切换为原文。")
                 : t("没有找到可朗读的文字，扫描件请先完成 OCR。")}
             </p>
-          ) : allCached ? (
-            <p className="flex items-center gap-1.5 text-foreground">
-              <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-              {partialSourceCoverage
-                ? t("当前已解析部分 {{total}} 句已缓存。", {
-                    total: totalTexts,
-                  })
-                : t("当前范围全部 {{total}} 句已缓存，朗读时直接播放。", {
-                    total: totalTexts,
-                  })}
-            </p>
           ) : (
-            <>
-              <p className="text-foreground">
-                {cachedInScope > 0
-                  ? t("共 {{total}} 句，已缓存 {{cached}} 句，待下载 {{missing}} 句（约 {{chars}} 字）。", {
-                      total: totalTexts,
-                      cached: cachedInScope,
-                      missing: missingCount,
-                      chars: missingChars,
-                    })
-                  : t("共 {{total}} 句（约 {{chars}} 字），将请求当前服务并缓存到本机。", {
-                      total: totalTexts,
-                      chars: missingChars,
-                    })}
-              </p>
-              {!localSpeech(activeConfig.provider) && (
-                <p className="text-muted-foreground">
-                  {isLoopbackSpeechURL(activeConfig.baseUrl)
-                    ? t("请求经本机地址转发，计费取决于上游服务；已缓存句子自动跳过。")
-                    : t("将向所选语音 API 发送待下载句子，可能产生费用；已缓存句子自动跳过。")}
-                </p>
+            <div className="space-y-2" data-speech-coverage-bar>
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium text-foreground">
+                  {allCached && (
+                    <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  {allCached
+                    ? partialSourceCoverage
+                      ? t("已解析部分已缓存")
+                      : t("已全部缓存")
+                    : t("缓存进度")}
+                </span>
+                <span className="font-medium tabular-nums text-foreground">
+                  {cachedInScope} / {checkedTotal}
+                </span>
+              </div>
+              <div
+                className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                role="progressbar"
+                aria-label={t("缓存进度")}
+                aria-valuemin={0}
+                aria-valuemax={checkedTotal}
+                aria-valuenow={cachedInScope}
+              >
+                <div
+                  className={
+                    allCached
+                      ? "h-full rounded-full bg-emerald-500 transition-[width] duration-200"
+                      : "h-full rounded-full bg-primary transition-[width] duration-200"
+                  }
+                  style={{ width: `${allCached ? 100 : cachedPct}%` }}
+                />
+              </div>
+              {missingCount > 0 && (
+                <div className="flex items-center justify-between text-muted-foreground tabular-nums">
+                  <span>{t("待下载 {{count}} 句", { count: missingCount })}</span>
+                  <span>{t("约 {{chars}} 字", { chars: missingChars })}</span>
+                </div>
               )}
-            </>
+            </div>
           )}
           {!inspecting &&
             scope !== "source" &&

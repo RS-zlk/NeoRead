@@ -277,7 +277,7 @@ it("opens directly on settings tab and saves speech settings via shared config s
 
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("语音预下载默认范围");
-  expect(dialog.textContent).toContain("请求经本机地址转发，计费取决于上游服务。");
+  expect(dialog.textContent).not.toContain("请求经本机地址转发");
 
   const voiceInput = dialog.querySelector<HTMLInputElement>(
     'input[aria-label="音色 ID"]',
